@@ -1,8 +1,8 @@
 # Dock Drive
 
-Dock Drive is a desktop storage dashboard built with Tauri 2, React, TypeScript, and Tailwind CSS.
+Dock Drive is a Tauri 2 desktop client for unified cloud storage. It combines a React desktop UI with a Rust application core, provider boundary, SQLite metadata database, and OS credential vault.
 
-The current implementation is a frontend prototype based on the supplied dashboard mockup. It contains mock data only and does not connect to storage providers, local files, or backend services.
+The current milestone implements the dashboard UI and a Google Drive account-connection foundation. File operations, transfers, sync, encryption, WebDAV, Telegram, and local filesystem providers are not implemented yet.
 
 ## Implemented Screens
 
@@ -10,6 +10,7 @@ The current implementation is a frontend prototype based on the supplied dashboa
 - Files
 - Transfers
 - Sync
+- Accounts
 
 ## Technology
 
@@ -19,6 +20,10 @@ The current implementation is a frontend prototype based on the supplied dashboa
 - Vite
 - Tailwind CSS
 - Lucide React
+- Rust workspace: `crates/core` and `crates/providers`
+- SQLite via `rusqlite`
+- OS credential vault via `keyring`
+- Google OAuth 2.0 Authorization Code + PKCE
 
 ## Requirements
 
@@ -50,6 +55,18 @@ Run the desktop app:
 npm run tauri dev
 ```
 
+## Google Drive Connection
+
+Google Drive connection is available only in the Tauri desktop app. Set the credentials for a Google OAuth **Desktop app** before starting it:
+
+```powershell
+$env:DOCKDRIVE_GOOGLE_CLIENT_ID = "your-client-id.apps.googleusercontent.com"
+$env:DOCKDRIVE_GOOGLE_CLIENT_SECRET = "client-secret-from-google-oauth-json"
+npm run tauri dev
+```
+
+The client secret is runtime configuration only. Do not commit it, store it in SQLite, or put it in frontend code. See [`docs/Google-Account-Connect.md`](docs/Google-Account-Connect.md).
+
 ## Verification
 
 ```bash
@@ -58,26 +75,31 @@ npm run lint
 npm run build
 ```
 
-Check the Tauri Rust shell:
+Check the complete Rust workspace:
 
 ```bash
-cd src-tauri
-cargo check
+cargo fmt --all -- --check
+cargo check --workspace --all-targets
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 ## Project Structure
 
 ```text
-src/                 React user interface
-src-tauri/           Tauri desktop shell and capabilities
-docs/screenshots/    UI reference mockup
+src/                         React user interface
+src-tauri/                   Thin Tauri shell, IPC commands, capabilities
+crates/core/                 Tauri-independent database and credential vault
+crates/providers/            Provider contracts and Google OAuth implementation
+docs/                        Implementation notes and UI reference mockup
 ```
 
 ## Current Scope
 
-- UI navigation and interactions use local React state.
-- Storage cards, files, transfer records, and sync changes use static mock data.
-- No privileged Tauri commands, filesystem access, provider integration, authentication, secrets, or encryption logic exists yet.
+- Dashboard, files, transfers, and sync use static UI data.
+- Google Drive account connection uses explicit user action, system browser, PKCE S256, a loopback callback, token exchange, OS credential vault storage, SQLite metadata, and revocation on disconnect.
+- Refresh tokens do not enter the frontend and are not written to SQLite.
+- Google Drive file operations, Telegram, local provider access, transfers, sync execution, encryption, and WebDAV remain unimplemented.
 
 Backend features must follow the architecture and security requirements in `AGENTS.md`.
 
