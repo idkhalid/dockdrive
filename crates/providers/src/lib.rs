@@ -1,6 +1,8 @@
 use async_trait::async_trait;
 use std::fmt::{Display, Formatter};
 
+pub mod gdrive;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemotePath(String);
 

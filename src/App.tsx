@@ -1,11 +1,13 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import {
   ArrowDown, ArrowUp, Check, ChevronDown, Cloud, File, Folder, Grid2X2, HardDrive,
   Info, LayoutDashboard, List, LockKeyhole, MoreHorizontal, Music2, Pause, Play, Plus,
   RefreshCw, Search, Settings, Shuffle, Upload, UserRound, X
 } from "lucide-react";
 
-type Page = "Overview" | "Files" | "Transfers" | "Sync";
+type Page = "Overview" | "Files" | "Transfers" | "Sync" | "Accounts";
 
 const nav = [
   ["Overview", LayoutDashboard], ["Files", File], ["Transfers", Shuffle], ["Sync", RefreshCw],
@@ -21,7 +23,7 @@ const providers = [
 function Sidebar({ page, setPage }: { page: Page; setPage: (page: Page) => void }) {
   return <aside className="flex w-56 shrink-0 flex-col border-r border-line bg-panel px-3 py-5">
     <div className="mb-7 flex items-center gap-2 px-3 text-xl font-bold tracking-tight"><Cloud className="h-7 w-7 text-blue-600" />Dock Drive</div>
-    <nav className="space-y-1">{nav.map(([name, Icon]) => <button key={name} onClick={() => name === "Overview" || name === "Files" || name === "Transfers" || name === "Sync" ? setPage(name) : undefined} className={`nav-item ${page === name ? "active" : ""}`}><Icon size={17} />{name}</button>)}</nav>
+    <nav className="space-y-1">{nav.map(([name, Icon]) => <button key={name} onClick={() => name !== "Settings" && setPage(name)} className={`nav-item ${page === name ? "active" : ""}`}><Icon size={17} />{name}</button>)}</nav>
     <div className="mt-auto flex items-center gap-2 px-3 text-xs text-slate-600"><span className="h-2.5 w-2.5 rounded-full bg-emerald-500" />Local Server Connected</div>
   </aside>;
 }
@@ -50,6 +52,21 @@ function Sync() { return <PageFrame title="Sync"><section className="card flex f
 
 function Status({ icon, count, label, tone }: { icon: React.ReactNode; count: string; label: string; tone: string }) { return <div className={`rounded-lg p-3 ${tone}`}><div className="flex gap-3 text-blue-600">{icon}<div><b className="block text-lg text-ink">{count}</b><span className="text-xs text-slate-700">{label}</span></div></div></div>; }
 
+type Account = { id: string; email: string; status: string };
+type ConnectEvent = { status: "connected" | "error"; message: string };
+const isTauri = "__TAURI_INTERNALS__" in window;
+
+function Accounts() {
+  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [message, setMessage] = useState("");
+  const [connecting, setConnecting] = useState(false);
+  const load = () => { if (isTauri) invoke<Account[]>("list_google_accounts").then(setAccounts).catch(error => setMessage(String(error))); };
+  useEffect(() => { let unlisten: (() => void) | undefined; load(); if (isTauri) listen<ConnectEvent>("google-connect-result", event => { setConnecting(false); setMessage(event.payload.message); load(); }).then(listener => { unlisten = listener; }); return () => unlisten?.(); }, []);
+  const connect = async () => { setMessage(""); setConnecting(true); try { await invoke("connect_google_drive"); } catch (error) { setConnecting(false); setMessage(String(error)); } };
+  const disconnect = async (id: string) => { setMessage(""); try { await invoke("disconnect_google_drive", { accountId: id }); load(); } catch (error) { setMessage(String(error)); } };
+  return <PageFrame title="Accounts" subtitle="Connect storage providers securely."><section className="card max-w-3xl p-5"><div className="flex flex-wrap items-center gap-4"><span className="flex h-11 w-11 items-center justify-center rounded-full bg-blue-50 text-lg font-bold text-blue-600">G</span><div className="mr-auto"><h2 className="font-semibold">Google Drive</h2><p className="text-sm text-slate-600">OAuth 2.0 connection with PKCE.</p></div><button className="primary-button disabled:cursor-not-allowed disabled:bg-slate-400" disabled={!isTauri || connecting} onClick={connect}>{connecting ? "Waiting for Google..." : "Add Account"}</button></div>{!isTauri && <p className="mt-4 rounded-md bg-amber-50 p-3 text-sm text-amber-800">Google Drive connection is available only in the Tauri desktop app.</p>}{message && <p className="mt-4 rounded-md bg-slate-50 p-3 text-sm text-slate-700">{message}</p>}</section><section className="mt-5 max-w-3xl"><h2 className="mb-3 font-semibold">Connected Accounts</h2>{accounts.length === 0 ? <div className="card p-8 text-center text-sm text-slate-600">No Google Drive accounts connected.</div> : <div className="card divide-y divide-line">{accounts.map(account => <div className="flex items-center gap-3 p-4" key={account.id}><Cloud className="text-blue-600" size={20} /><div className="mr-auto"><b className="block text-sm">{account.email}</b><span className="text-xs text-emerald-600">{account.status}</span></div><button className="rounded-md border border-line px-3 py-1.5 text-sm hover:bg-slate-50" onClick={() => disconnect(account.id)}>Disconnect</button></div>)}</div>}</section></PageFrame>;
+}
+
 function PageFrame({ title, subtitle, toolbar, children }: { title: string; subtitle?: string; toolbar?: React.ReactNode; children: React.ReactNode }) { return <main className="flex min-w-0 flex-1 flex-col"><header className="flex min-h-20 items-center justify-between gap-3 border-b border-line px-5"><div><h1 className="text-2xl font-bold tracking-tight">{title}</h1>{subtitle && <p className="mt-1 text-sm text-slate-700">{subtitle}</p>}</div>{toolbar && <div className="flex flex-wrap items-center justify-end gap-2">{toolbar}</div>}</header><div className="min-w-0 p-5">{children}</div></main>; }
 
-export function App() { const [page, setPage] = useState<Page>("Overview"); return <div className="flex min-h-screen bg-white"><Sidebar page={page} setPage={setPage} />{page === "Overview" && <Overview />}{page === "Files" && <Files />}{page === "Transfers" && <Transfers />}{page === "Sync" && <Sync />}</div>; }
+export function App() { const [page, setPage] = useState<Page>("Overview"); return <div className="flex min-h-screen bg-white"><Sidebar page={page} setPage={setPage} />{page === "Overview" && <Overview />}{page === "Files" && <Files />}{page === "Transfers" && <Transfers />}{page === "Sync" && <Sync />}{page === "Accounts" && <Accounts />}</div>; }

@@ -11,7 +11,7 @@
   },
   "app": {
     "windows": [{ "title": "Dock Drive", "width": 1200, "height": 760, "minWidth": 900, "minHeight": 620 }],
-    "security": { "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:;" }
+    "security": { "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost;" }
   },
   "bundle": { "active": true, "targets": "all" }
 }
