@@ -1,0 +1,13 @@
+[workspace]
+members = ["crates/core", "crates/providers", "src-tauri"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "UNLICENSED"
+
+[workspace.dependencies]
+async-trait = "0.1.89"
+rusqlite = { version = "0.38.0", features = ["bundled"] }
+thiserror = "2.0.18"
