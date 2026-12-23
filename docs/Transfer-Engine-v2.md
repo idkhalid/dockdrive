@@ -41,3 +41,31 @@
 - Job model is not yet persisted in SQLite.
 - Existing Tauri upload/download paths do not use `TransferJob` yet.
 - Retry/backoff/concurrency limits, local queue integration, checksum validation, cache, and cleanup are pending commits 2-8.
+
+## Commit 2: Persistent Queue and Startup Recovery
+
+### Changes
+
+- Added migration `006_transfer_jobs.sql` extending `transfers` with generic operation/endpoint/checkpoint/attempt columns while preserving legacy Google UI columns.
+- Added `Database::save_transfer_job`, `transfer_job`, `transfer_jobs`, and `recover_transfer_jobs`.
+- Endpoint locations are persisted as versioned JSON with typed validation on load; provider paths are re-parsed through `RemotePath`.
+- Session references store only the non-secret vault key (`session_key`), never the session URI.
+- Startup recovery transitions persisted `running`/`paused` jobs to `interrupted` through the state machine, preserves checkpoints, sets an explicit interruption error when missing, and leaves `queued` jobs queued.
+- `clear_finished_transfers` preserves `queued` jobs in SQLite and Tauri cleanup; finished generic jobs are still cleanable.
+- Tauri startup calls `recover_transfer_jobs` before legacy interrupt handling; transfer events map `queued` explicitly; Transfers UI recognizes queued state.
+
+### Verification
+
+- `cargo fmt --all -- --check`: passed
+- `cargo check --workspace --all-targets`: passed
+- `cargo test --workspace`: 54 passed (4 app + 22 core + 28 providers), 0 failed
+- `cargo clippy --workspace --all-targets -- -D warnings`: passed
+- `npm run typecheck`: passed
+- `npm run lint`: passed
+- `npm run build`: passed
+
+### Known Limitations After Commit 2
+
+- Generic jobs are persisted and recovered, but Tauri Google/local transfer execution still uses the existing legacy paths until commits 3-5.
+- No scheduler/auto-start queue processing yet; queued/interrupted jobs remain pending until commit 3.
+- Copy direction is stored as `copy`; legacy Transfers UI direction rendering for copy will be updated with local queue integration.

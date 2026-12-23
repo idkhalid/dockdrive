@@ -607,6 +607,7 @@ fn transfer_event_from_row(row: &TransferRow) -> TransferProgressEvent {
         },
         provider: "Google Drive",
         status: match row.status.as_str() {
+            "queued" => "queued",
             "completed" => "completed",
             "error" => "error",
             "interrupted" => "interrupted",
@@ -1708,17 +1709,18 @@ fn clear_finished_transfers(app: AppHandle, state: State<'_, AppState>) -> Resul
         let rows = database
             .transfers()
             .map_err(|_| "Transfer history could not be loaded".to_owned())?;
-        for row in rows
-            .iter()
-            .filter(|row| row.status != "running" && row.status != "paused")
-        {
+        for row in rows.iter().filter(|row| {
+            row.status != "queued" && row.status != "running" && row.status != "paused"
+        }) {
             cleanup_transfer_artifacts(&app, row);
         }
         database
             .clear_finished_transfers()
             .map_err(|_| "Transfer history could not be cleared".to_owned())?;
         rows.into_iter()
-            .filter(|row| row.status != "running" && row.status != "paused")
+            .filter(|row| {
+                row.status != "queued" && row.status != "running" && row.status != "paused"
+            })
             .map(|row| row.id)
             .collect::<Vec<_>>()
     };
@@ -1867,6 +1869,7 @@ fn main() {
             let data_dir = app.path().app_data_dir()?;
             fs::create_dir_all(&data_dir)?;
             let database = Database::open(&data_dir.join("dockdrive.sqlite3"))?;
+            database.recover_transfer_jobs()?;
             database.interrupt_running_transfers()?;
             let google_ids = database
                 .google_accounts()?

@@ -1,7 +1,11 @@
+use crate::transfer::{
+    TransferCheckpoint, TransferJob, TransferLocation, TransferOperation, TransferStatus,
+};
 use crate::vfs::StorageRoot;
 use dockdrive_providers::RemotePath;
 use rusqlite::{Connection, OptionalExtension};
-use std::path::Path;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 
 const MIGRATIONS: &[(&str, &str)] = &[
     (
@@ -24,7 +28,183 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "005_app_settings.sql",
         include_str!("migrations/005_app_settings.sql"),
     ),
+    (
+        "006_transfer_jobs.sql",
+        include_str!("migrations/006_transfer_jobs.sql"),
+    ),
 ];
+
+const TRANSFER_JOB_COLUMNS: &str = "id, name, operation, status, transferred, total, attempts, error, source_json, destination_json, checkpoint_partial_path, checkpoint_session_key";
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum StoredLocation {
+    LocalFile {
+        path: String,
+    },
+    Downloads {
+        directory: String,
+        file_name: String,
+    },
+    Provider {
+        provider: String,
+        account_id: String,
+        path: String,
+    },
+}
+
+impl StoredLocation {
+    fn from_location(location: &TransferLocation) -> Self {
+        match location {
+            TransferLocation::LocalFile(path) => Self::LocalFile {
+                path: path.to_string_lossy().to_string(),
+            },
+            TransferLocation::Downloads {
+                directory,
+                file_name,
+            } => Self::Downloads {
+                directory: directory.to_string_lossy().to_string(),
+                file_name: file_name.clone(),
+            },
+            TransferLocation::Provider {
+                provider,
+                account_id,
+                path,
+            } => Self::Provider {
+                provider: provider.clone(),
+                account_id: account_id.clone(),
+                path: path.as_str().to_owned(),
+            },
+        }
+    }
+
+    fn into_location(self) -> Result<TransferLocation, std::io::Error> {
+        match self {
+            Self::LocalFile { path } => Ok(TransferLocation::LocalFile(PathBuf::from(path))),
+            Self::Downloads {
+                directory,
+                file_name,
+            } => Ok(TransferLocation::Downloads {
+                directory: PathBuf::from(directory),
+                file_name,
+            }),
+            Self::Provider {
+                provider,
+                account_id,
+                path,
+            } => {
+                let path = if path.is_empty() {
+                    RemotePath::root()
+                } else {
+                    RemotePath::parse(path).map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "stored transfer provider path is invalid",
+                        )
+                    })?
+                };
+                Ok(TransferLocation::Provider {
+                    provider,
+                    account_id,
+                    path,
+                })
+            }
+        }
+    }
+}
+
+fn text_conversion_error(index: usize, message: &str) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        index,
+        rusqlite::types::Type::Text,
+        Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            message.to_owned(),
+        )),
+    )
+}
+
+fn encode_location(location: &TransferLocation) -> Result<String, rusqlite::Error> {
+    serde_json::to_string(&StoredLocation::from_location(location)).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
+    })
+}
+
+fn decode_location(index: usize, value: &str) -> Result<TransferLocation, rusqlite::Error> {
+    let stored = serde_json::from_str::<StoredLocation>(value).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Text,
+            Box::new(error),
+        )
+    })?;
+    stored.into_location().map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Text,
+            Box::new(error),
+        )
+    })
+}
+
+fn location_owner(job: &TransferJob) -> (String, String) {
+    match &job.destination {
+        TransferLocation::Provider {
+            provider,
+            account_id,
+            ..
+        } => (provider.clone(), account_id.clone()),
+        _ => match &job.source {
+            TransferLocation::Provider {
+                provider,
+                account_id,
+                ..
+            } => (provider.clone(), account_id.clone()),
+            _ => ("Local".to_owned(), "local".to_owned()),
+        },
+    }
+}
+
+fn transfer_job_from_row(row: &rusqlite::Row<'_>) -> Result<TransferJob, rusqlite::Error> {
+    let id: String = row.get(0)?;
+    let name: String = row.get(1)?;
+    let operation_value: String = row.get(2)?;
+    let operation = TransferOperation::parse(&operation_value)
+        .ok_or_else(|| text_conversion_error(2, "stored transfer operation is invalid"))?;
+    let status = TransferStatus::parse(&row.get::<_, String>(3)?)
+        .ok_or_else(|| text_conversion_error(3, "stored transfer status is invalid"))?;
+    let transferred = row.get::<_, i64>(4)?;
+    let total = row.get::<_, Option<i64>>(5)?;
+    let attempts = row.get::<_, i64>(6)?;
+    let error: Option<String> = row.get(7)?;
+    let source = decode_location(8, &row.get::<_, String>(8)?)?;
+    let destination = decode_location(9, &row.get::<_, String>(9)?)?;
+    let partial_path = row.get::<_, Option<String>>(10)?.map(PathBuf::from);
+    let session_key: Option<String> = row.get(11)?;
+    Ok(TransferJob {
+        id,
+        name,
+        operation,
+        source,
+        destination,
+        status,
+        transferred: u64::try_from(transferred)
+            .map_err(|_| text_conversion_error(4, "stored transfer progress is invalid"))?,
+        total: total
+            .map(|value| {
+                u64::try_from(value)
+                    .map_err(|_| text_conversion_error(5, "stored transfer total is invalid"))
+            })
+            .transpose()?,
+        attempts: u32::try_from(attempts)
+            .map_err(|_| text_conversion_error(6, "stored transfer attempts are invalid"))?,
+        error,
+        checkpoint: TransferCheckpoint {
+            partial_path,
+            session_key,
+        },
+    })
+}
 
 pub struct Database {
     connection: Connection,
@@ -275,10 +455,109 @@ impl Database {
 
     pub fn clear_finished_transfers(&self) -> Result<(), rusqlite::Error> {
         self.connection.execute(
-            "DELETE FROM transfers WHERE status NOT IN ('running', 'paused')",
+            "DELETE FROM transfers WHERE status NOT IN ('running', 'paused', 'queued')",
             [],
         )?;
         Ok(())
+    }
+
+    pub fn save_transfer_job(&self, job: &TransferJob) -> Result<(), rusqlite::Error> {
+        let (provider, account_id) = location_owner(job);
+        let source = encode_location(&job.source)?;
+        let destination = encode_location(&job.destination)?;
+        let partial_path = job
+            .checkpoint
+            .partial_path
+            .as_ref()
+            .map(|path| path.to_string_lossy().to_string());
+        let progress = job.transferred.min(i64::MAX as u64) as i64;
+        let total = job.total.map(|value| value.min(i64::MAX as u64) as i64);
+        let attempts = i64::from(job.attempts);
+        self.connection.execute(
+            "INSERT INTO transfers (id, account_id, parent_id, direction, provider, name, status, transferred, total, speed_bps, error, file_id, local_path, operation, source_json, destination_json, checkpoint_partial_path, checkpoint_session_key, attempts)
+             VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, NULL, NULL, ?10, ?11, ?12, ?13, ?14, ?15)
+             ON CONFLICT(id) DO UPDATE SET
+               account_id = excluded.account_id,
+               direction = excluded.direction,
+               provider = excluded.provider,
+               name = excluded.name,
+               status = excluded.status,
+               transferred = excluded.transferred,
+               total = excluded.total,
+               speed_bps = NULL,
+               error = excluded.error,
+               operation = excluded.operation,
+               source_json = excluded.source_json,
+               destination_json = excluded.destination_json,
+               checkpoint_partial_path = excluded.checkpoint_partial_path,
+               checkpoint_session_key = excluded.checkpoint_session_key,
+               attempts = excluded.attempts,
+               updated_at = CURRENT_TIMESTAMP",
+            (
+                &job.id,
+                &account_id,
+                job.operation.as_str(),
+                &provider,
+                &job.name,
+                job.status.as_str(),
+                progress,
+                total,
+                &job.error,
+                job.operation.as_str(),
+                &source,
+                &destination,
+                partial_path,
+                &job.checkpoint.session_key,
+                attempts,
+            ),
+        )?;
+        Ok(())
+    }
+
+    pub fn transfer_job(&self, id: &str) -> Result<Option<TransferJob>, rusqlite::Error> {
+        self.connection
+            .query_row(
+                &format!(
+                    "SELECT {TRANSFER_JOB_COLUMNS} FROM transfers WHERE id = ?1 AND operation <> ''"
+                ),
+                [id],
+                transfer_job_from_row,
+            )
+            .optional()
+    }
+
+    pub fn transfer_jobs(&self) -> Result<Vec<TransferJob>, rusqlite::Error> {
+        let mut statement = self.connection.prepare(&format!(
+            "SELECT {TRANSFER_JOB_COLUMNS} FROM transfers WHERE operation <> '' ORDER BY rowid DESC"
+        ))?;
+        let jobs = statement.query_map([], transfer_job_from_row)?.collect();
+        jobs
+    }
+
+    pub fn recover_transfer_jobs(&self) -> Result<usize, rusqlite::Error> {
+        let jobs = self.transfer_jobs()?;
+        let mut recovered = 0;
+        for mut job in jobs {
+            if !matches!(job.status, TransferStatus::Running | TransferStatus::Paused) {
+                continue;
+            }
+            job.status = job
+                .status
+                .transition(TransferStatus::Interrupted)
+                .map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })?;
+            if job.error.is_none() {
+                job.error = Some("Interrupted by app exit".to_owned());
+            }
+            self.save_transfer_job(&job)?;
+            recovered += 1;
+        }
+        Ok(recovered)
     }
 
     pub fn migrate(&self) -> Result<(), rusqlite::Error> {
@@ -454,6 +733,92 @@ mod tests {
 
         database.delete_google_account("account-1").unwrap();
         assert!(database.storage_roots().unwrap().is_empty());
+    }
+
+    #[test]
+    fn transfer_jobs_round_trip_and_recover_running_and_paused() {
+        use crate::transfer::{TransferJob, TransferLocation, TransferOperation, TransferStatus};
+        use dockdrive_providers::RemotePath;
+        use std::path::PathBuf;
+
+        let database = Database::open_in_memory().unwrap();
+        let local = TransferLocation::LocalFile(PathBuf::from("C:\\tmp\\report.pdf"));
+        let provider = |path: &str| TransferLocation::Provider {
+            provider: "google_drive".to_owned(),
+            account_id: "account-1".to_owned(),
+            path: RemotePath::parse(path).unwrap(),
+        };
+        let downloads = TransferLocation::Downloads {
+            directory: PathBuf::from("C:\\Downloads"),
+            file_name: "report.pdf".to_owned(),
+        };
+
+        let mut running = TransferJob::new(
+            "running-1",
+            "report.pdf",
+            TransferOperation::Upload,
+            local.clone(),
+            provider("docs/report.pdf"),
+        )
+        .unwrap();
+        running.transition(TransferStatus::Running).unwrap();
+        running.apply_progress(12, Some(42));
+        running.checkpoint.session_key = Some("upload:running-1".to_owned());
+        running.attempts = 2;
+        database.save_transfer_job(&running).unwrap();
+
+        let mut paused = TransferJob::new(
+            "paused-1",
+            "report.pdf",
+            TransferOperation::Download,
+            provider("docs/report.pdf"),
+            downloads,
+        )
+        .unwrap();
+        paused.transition(TransferStatus::Running).unwrap();
+        paused.transition(TransferStatus::Paused).unwrap();
+        paused.checkpoint.partial_path = Some(PathBuf::from("C:\\partials\\paused-1.part"));
+        database.save_transfer_job(&paused).unwrap();
+
+        let queued = TransferJob::new(
+            "queued-1",
+            "copy.pdf",
+            TransferOperation::Copy,
+            provider("docs/copy.pdf"),
+            provider("backup/copy.pdf"),
+        )
+        .unwrap();
+        database.save_transfer_job(&queued).unwrap();
+
+        let loaded = database.transfer_job("running-1").unwrap().unwrap();
+        assert_eq!(loaded, running);
+        assert_eq!(database.transfer_jobs().unwrap().len(), 3);
+        assert_eq!(database.transfer_job("missing").unwrap(), None);
+
+        assert_eq!(database.recover_transfer_jobs().unwrap(), 2);
+        let recovered = database.transfer_job("running-1").unwrap().unwrap();
+        assert_eq!(recovered.status, TransferStatus::Interrupted);
+        assert_eq!(recovered.error.as_deref(), Some("Interrupted by app exit"));
+        assert_eq!(recovered.transferred, 12);
+        assert_eq!(
+            recovered.checkpoint.session_key.as_deref(),
+            Some("upload:running-1")
+        );
+        let recovered_paused = database.transfer_job("paused-1").unwrap().unwrap();
+        assert_eq!(recovered_paused.status, TransferStatus::Interrupted);
+        assert_eq!(
+            recovered_paused.checkpoint.partial_path,
+            Some(PathBuf::from("C:\\partials\\paused-1.part"))
+        );
+        assert_eq!(
+            database.transfer_job("queued-1").unwrap().unwrap().status,
+            TransferStatus::Queued
+        );
+        assert_eq!(database.recover_transfer_jobs().unwrap(), 0);
+
+        database.clear_finished_transfers().unwrap();
+        assert!(database.transfer_job("queued-1").unwrap().is_some());
+        assert!(database.transfer_job("running-1").unwrap().is_none());
     }
 
     #[test]

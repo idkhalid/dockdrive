@@ -447,7 +447,7 @@ function GoogleAccountRow({ entry }: { entry: AccountQuota }) {
   </div>;
 }
 
-type TransferRecord = { id: string; name: string; direction: "upload" | "download"; provider: string; status: "running" | "paused" | "completed" | "error" | "interrupted" | "cancelled"; transferred: number; total: number | null; speed_bps: number | null; error: string | null };
+type TransferRecord = { id: string; name: string; direction: "upload" | "download"; provider: string; status: "queued" | "running" | "paused" | "completed" | "error" | "interrupted" | "cancelled"; transferred: number; total: number | null; speed_bps: number | null; error: string | null };
 
 function DesktopTransfers() {
   const [records, setRecords] = useState<TransferRecord[]>([]);
@@ -485,7 +485,7 @@ function DesktopTransfers() {
   const clearCompleted = async () => {
     try {
       await invoke("clear_finished_transfers");
-      setRecords(prev => prev.filter(record => record.status === "running" || record.status === "paused"));
+      setRecords(prev => prev.filter(record => record.status === "queued" || record.status === "running" || record.status === "paused"));
     } catch (reason) {
       setError(String(reason));
     }
@@ -517,8 +517,8 @@ function DesktopTransfers() {
   };
 
   const filtered = records.filter(record => tab === "all" || record.direction === tab);
-  const running = records.filter(record => record.status === "running" || record.status === "paused").length;
-  const hasFinished = records.some(record => record.status !== "running" && record.status !== "paused");
+  const running = records.filter(record => record.status === "queued" || record.status === "running" || record.status === "paused").length;
+  const hasFinished = records.some(record => record.status !== "queued" && record.status !== "running" && record.status !== "paused");
 
   return <PageFrame title="Transfers" toolbar={<button className="icon-button w-auto gap-2 px-3 disabled:cursor-not-allowed disabled:opacity-50" disabled={!hasFinished} onClick={() => void clearCompleted()}><Trash2 size={16} />Clear completed</button>}>
     <div className="mb-5 flex gap-6 border-b border-line text-sm">
@@ -534,7 +534,7 @@ function DesktopTransfers() {
         <td className="p-3"><span className="flex items-center gap-2"><span className="h-1.5 w-16 overflow-hidden rounded bg-slate-200"><span className={`block h-full rounded ${record.status === "completed" ? "bg-emerald-500" : record.status === "error" ? "bg-red-500" : "bg-blue-500"} ${record.status === "running" && percent === null ? "animate-pulse" : ""}`} style={{ width: percent !== null ? `${percent}%` : "100%" }} /></span><small>{percent !== null ? `${percent}%` : record.status === "running" ? "..." : "-"}</small></span></td>
         <td className="p-3 text-xs">{record.total ? formatBytes(record.total) : record.transferred > 0 ? formatBytes(record.transferred) : "-"}</td>
         <td className="p-3 text-xs">{record.status === "running" && record.speed_bps ? `${formatBytes(record.speed_bps)}/s` : "-"}</td>
-        <td className="p-3 text-xs"><span className={`rounded px-1.5 py-0.5 text-xs ${record.status === "completed" ? "bg-emerald-100 text-emerald-700" : record.status === "error" ? "bg-red-100 text-red-700" : record.status === "interrupted" || record.status === "paused" ? "bg-amber-100 text-amber-700" : record.status === "cancelled" ? "bg-slate-100 text-slate-600" : "bg-blue-100 text-blue-700"}`}>{record.status === "completed" ? "Completed" : record.status === "error" ? "Error" : record.status === "interrupted" ? "Interrupted" : record.status === "paused" ? "Paused" : record.status === "cancelled" ? "Cancelled" : "Running"}</span>{record.status === "running" ? <><button className="ml-2 rounded border border-line px-2 py-0.5 text-xs hover:bg-slate-50 disabled:opacity-50" disabled={controlId === `pause_transfer:${record.id}`} onClick={() => void control("pause_transfer", record.id)}>Pause</button><button className="ml-1 rounded border border-line px-2 py-0.5 text-xs text-red-600 hover:bg-red-50 disabled:opacity-50" disabled={controlId === `cancel_transfer:${record.id}`} onClick={() => void control("cancel_transfer", record.id)}>Cancel</button></> : null}{record.status === "paused" ? <><button className="ml-2 rounded border border-line px-2 py-0.5 text-xs hover:bg-slate-50 disabled:opacity-50" disabled={controlId === `resume_transfer:${record.id}`} onClick={() => void control("resume_transfer", record.id)}>Resume</button><button className="ml-1 rounded border border-line px-2 py-0.5 text-xs text-red-600 hover:bg-red-50 disabled:opacity-50" disabled={controlId === `cancel_transfer:${record.id}`} onClick={() => void control("cancel_transfer", record.id)}>Cancel</button></> : null}{record.status === "error" || record.status === "interrupted" || record.status === "cancelled" ? <button className="ml-2 rounded border border-line px-2 py-0.5 text-xs hover:bg-slate-50 disabled:opacity-50" disabled={retryingId === record.id} onClick={() => void retry(record.id)}>{retryingId === record.id ? "Retrying..." : "Retry"}</button> : null}</td>
+        <td className="p-3 text-xs"><span className={`rounded px-1.5 py-0.5 text-xs ${record.status === "completed" ? "bg-emerald-100 text-emerald-700" : record.status === "error" ? "bg-red-100 text-red-700" : record.status === "interrupted" || record.status === "paused" ? "bg-amber-100 text-amber-700" : record.status === "cancelled" ? "bg-slate-100 text-slate-600" : "bg-blue-100 text-blue-700"}`}>{record.status === "completed" ? "Completed" : record.status === "error" ? "Error" : record.status === "interrupted" ? "Interrupted" : record.status === "paused" ? "Paused" : record.status === "cancelled" ? "Cancelled" : record.status === "queued" ? "Queued" : "Running"}</span>{record.status === "running" ? <><button className="ml-2 rounded border border-line px-2 py-0.5 text-xs hover:bg-slate-50 disabled:opacity-50" disabled={controlId === `pause_transfer:${record.id}`} onClick={() => void control("pause_transfer", record.id)}>Pause</button><button className="ml-1 rounded border border-line px-2 py-0.5 text-xs text-red-600 hover:bg-red-50 disabled:opacity-50" disabled={controlId === `cancel_transfer:${record.id}`} onClick={() => void control("cancel_transfer", record.id)}>Cancel</button></> : null}{record.status === "paused" ? <><button className="ml-2 rounded border border-line px-2 py-0.5 text-xs hover:bg-slate-50 disabled:opacity-50" disabled={controlId === `resume_transfer:${record.id}`} onClick={() => void control("resume_transfer", record.id)}>Resume</button><button className="ml-1 rounded border border-line px-2 py-0.5 text-xs text-red-600 hover:bg-red-50 disabled:opacity-50" disabled={controlId === `cancel_transfer:${record.id}`} onClick={() => void control("cancel_transfer", record.id)}>Cancel</button></> : null}{record.status === "error" || record.status === "interrupted" || record.status === "cancelled" ? <button className="ml-2 rounded border border-line px-2 py-0.5 text-xs hover:bg-slate-50 disabled:opacity-50" disabled={retryingId === record.id} onClick={() => void retry(record.id)}>{retryingId === record.id ? "Retrying..." : "Retry"}</button> : null}</td>
       </tr>;
     })}</tbody></table></div>}
     <div className="mt-4 flex flex-wrap justify-between gap-2 border-t border-line pt-4 text-xs text-slate-600"><span className="flex gap-2"><HardDrive size={16} />Queue: {records.length} items • {running} active</span><span>Pause/resume works in-session; retry resumes from checkpoint when available</span></div>

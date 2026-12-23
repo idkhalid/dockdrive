@@ -1012,6 +1012,8 @@ dependencies = [
  "getrandom 0.3.4",
  "keyring",
  "rusqlite",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tower-http",
