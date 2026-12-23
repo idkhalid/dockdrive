@@ -241,7 +241,7 @@ impl GoogleOAuthTransaction {
         let access_token = token.access_token;
         let profile = reqwest::blocking::Client::new()
             .get("https://www.googleapis.com/oauth2/v3/userinfo")
-            .bearer_auth(access_token)
+            .bearer_auth(&access_token)
             .send()
             .map_err(|_| OAuthError::ProfileLookup)?
             .error_for_status()
@@ -255,6 +255,7 @@ impl GoogleOAuthTransaction {
             provider_account_id: profile.sub,
             email: profile.email,
             refresh_token,
+            access_token,
         })
     }
 }
@@ -282,6 +283,7 @@ pub struct GoogleCredentials {
     pub provider_account_id: String,
     pub email: String,
     pub refresh_token: String,
+    pub access_token: String,
 }
 
 pub fn revoke_refresh_token(refresh_token: &str) -> Result<(), OAuthError> {

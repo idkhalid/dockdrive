@@ -67,6 +67,112 @@ function Accounts() {
   return <PageFrame title="Accounts" subtitle="Connect storage providers securely."><section className="card max-w-3xl p-5"><div className="flex flex-wrap items-center gap-4"><span className="flex h-11 w-11 items-center justify-center rounded-full bg-blue-50 text-lg font-bold text-blue-600">G</span><div className="mr-auto"><h2 className="font-semibold">Google Drive</h2><p className="text-sm text-slate-600">OAuth 2.0 connection with PKCE.</p></div><button className="primary-button disabled:cursor-not-allowed disabled:bg-slate-400" disabled={!isTauri || connecting} onClick={connect}>{connecting ? "Waiting for Google..." : "Add Account"}</button></div>{!isTauri && <p className="mt-4 rounded-md bg-amber-50 p-3 text-sm text-amber-800">Google Drive connection is available only in the Tauri desktop app.</p>}{message && <p className="mt-4 rounded-md bg-slate-50 p-3 text-sm text-slate-700">{message}</p>}</section><section className="mt-5 max-w-3xl"><h2 className="mb-3 font-semibold">Connected Accounts</h2>{accounts.length === 0 ? <div className="card p-8 text-center text-sm text-slate-600">No Google Drive accounts connected.</div> : <div className="card divide-y divide-line">{accounts.map(account => <div className="flex items-center gap-3 p-4" key={account.id}><Cloud className="text-blue-600" size={20} /><div className="mr-auto"><b className="block text-sm">{account.email}</b><span className="text-xs text-emerald-600">{account.status}</span></div><button className="rounded-md border border-line px-3 py-1.5 text-sm hover:bg-slate-50" onClick={() => disconnect(account.id)}>Disconnect</button></div>)}</div>}</section></PageFrame>;
 }
 
+type GoogleFile = { id: string; name: string; mime_type: string; size: number | null; modified_time: string | null };
+type GoogleFilePage = { next_page_token: string | null; files: GoogleFile[] };
+const GOOGLE_FOLDER_MIME = "application/vnd.google-apps.folder";
+
+function formatBytes(size: number | null) {
+  if (size === null) return "-";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let value = size;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit += 1; }
+  return `${unit === 0 ? value : value.toFixed(1)} ${units[unit]}`;
+}
+
+function formatModified(value: string | null) {
+  if (!value) return "-";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return date.toLocaleString(undefined, { month: "short", day: "numeric", year: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+
+function GoogleFiles({ onOpenAccounts }: { onOpenAccounts: () => void }) {
+  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [accountId, setAccountId] = useState("");
+  const [folderPath, setFolderPath] = useState<{ id: string; name: string }[]>([]);
+  const [files, setFiles] = useState<GoogleFile[]>([]);
+  const [nextToken, setNextToken] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState("");
+  const [search, setSearch] = useState("");
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+
+  const currentFolderId = folderPath.length > 0 ? folderPath[folderPath.length - 1].id : "root";
+
+  const loadPage = async (id: string, folderId: string, token: string | null) => {
+    setLoading(true);
+    setError("");
+    try {
+      const page = await invoke<GoogleFilePage>("list_google_folder", { accountId: id, folderId, pageToken: token });
+      setFiles(prev => token ? [...prev, ...page.files] : page.files);
+      setNextToken(page.next_page_token);
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setLoading(false);
+      setLoaded(true);
+    }
+  };
+
+  useEffect(() => {
+    let cancelled = false;
+    invoke<Account[]>("list_google_accounts").then(list => {
+      if (cancelled) return;
+      setAccounts(list);
+      if (list.length > 0) setAccountId(list[0].id);
+      else setLoaded(true);
+    }).catch(reason => {
+      if (cancelled) return;
+      setError(String(reason));
+      setLoaded(true);
+    });
+    return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => {
+    if (!accountId) return;
+    let cancelled = false;
+    setFiles([]);
+    setNextToken(null);
+    setSelectedId("");
+    setSearch("");
+    setLoading(true);
+    setError("");
+    invoke<GoogleFilePage>("list_google_folder", { accountId, folderId: currentFolderId, pageToken: null }).then(page => {
+      if (cancelled) return;
+      setFiles(page.files);
+      setNextToken(page.next_page_token);
+    }).catch(reason => {
+      if (!cancelled) setError(String(reason));
+    }).finally(() => {
+      if (cancelled) return;
+      setLoading(false);
+      setLoaded(true);
+    });
+    return () => { cancelled = true; };
+  }, [accountId, currentFolderId]);
+
+  const reload = () => { if (accountId) void loadPage(accountId, currentFolderId, null); };
+  const visibleFiles = files.filter(file => file.name.toLowerCase().includes(search.toLowerCase()));
+  const selectedFile = files.find(file => file.id === selectedId) ?? null;
+  const selectedAccount = accounts.find(account => account.id === accountId) ?? null;
+
+  return <PageFrame title="Files" toolbar={<><label className="relative"><Search className="absolute left-3 top-2.5 h-4 w-4 text-slate-500" /><input value={search} onChange={event => setSearch(event.target.value)} className="h-9 w-52 rounded-md border border-line bg-slate-50 pl-9 text-xs outline-none focus:border-blue-500" placeholder="Search files..." /></label><button className="icon-button" onClick={reload} title="Refresh"><RefreshCw size={17} /></button><button className="icon-button" title="List view"><List size={17} /></button><button className="icon-button" title="Grid view"><Grid2X2 size={17} /></button><button className="icon-button w-auto gap-2 px-3 disabled:opacity-50" disabled title="Not implemented yet"><Folder size={17} />New folder</button><button className="primary-button disabled:bg-slate-400" disabled title="Not implemented yet"><Upload size={17} />Upload</button></>}>
+    <div className="mb-7 flex flex-wrap items-center gap-2 text-sm">
+      <button className="hover:text-blue-600" onClick={() => setFolderPath([])}>All files</button>
+      <span>/</span>
+      <b>{selectedAccount?.email ?? "Google Drive"}</b>
+      {folderPath.map((folder, index) => <span key={folder.id} className="flex items-center gap-2"><span>/</span>{index === folderPath.length - 1 ? <b>{folder.name}</b> : <button className="hover:text-blue-600" onClick={() => setFolderPath(prev => prev.slice(0, index + 1))}>{folder.name}</button>}</span>)}
+      {folderPath.length > 0 && <button className="rounded-md border border-line px-2 py-0.5 text-xs hover:bg-slate-50" onClick={() => setFolderPath(prev => prev.slice(0, -1))}>Back</button>}
+      {accounts.length > 1 && <select className="ml-auto rounded-md border border-line bg-white px-2 py-1 text-xs" value={accountId} onChange={event => { setFolderPath([]); setAccountId(event.target.value); }}>{accounts.map(account => <option key={account.id} value={account.id}>{account.email}</option>)}</select>}
+    </div>
+    {error && <p className="mb-4 rounded-md bg-red-50 p-3 text-sm text-red-700">{error}</p>}
+    {loaded && accounts.length === 0 ? <div className="card flex flex-col items-center gap-3 p-10 text-center"><Cloud className="h-10 w-10 text-blue-500" /><div><h2 className="font-semibold">No Google Drive account connected</h2><p className="mt-1 text-sm text-slate-600">Connect an account to browse files stored by Dock Drive.</p></div><button className="primary-button" onClick={onOpenAccounts}>Open Accounts</button></div> : <div className="grid min-h-[430px] grid-cols-1 lg:grid-cols-[1fr_200px]"><div className="overflow-auto"><table className="w-full min-w-[620px] text-sm"><thead><tr className="table-head"><th className="p-3">Name</th><th className="p-3">Location</th><th className="p-3">Size</th><th className="p-3">Modified</th></tr></thead><tbody>{visibleFiles.map(file => { const isFolder = file.mime_type === GOOGLE_FOLDER_MIME; const RowIcon = isFolder ? Folder : File; return <tr className={`table-row cursor-pointer ${selectedId === file.id ? "bg-blue-100" : ""}`} key={file.id} onClick={() => { if (isFolder) { setSelectedId(""); setFolderPath(prev => [...prev, { id: file.id, name: file.name }]); } else { setSelectedId(file.id); } }}><td className="p-3"><span className="flex items-center gap-3"><RowIcon className={`h-4 w-4 ${isFolder ? "text-amber-400" : "text-blue-500"}`} />{file.name}</span></td><td className="p-3 text-xs">Google Drive</td><td className="p-3 text-xs">{isFolder ? "-" : formatBytes(file.size)}</td><td className="p-3 text-xs">{formatModified(file.modified_time)}</td></tr>})}{loading && <tr><td className="p-3 text-xs text-slate-600" colSpan={4}>Loading files...</td></tr>}{loaded && !loading && visibleFiles.length === 0 && <tr><td className="p-3 text-xs text-slate-600" colSpan={4}>No files found.</td></tr>}</tbody></table>{nextToken && <button className="m-3 rounded-md border border-line px-3 py-1.5 text-sm hover:bg-slate-50 disabled:opacity-50" disabled={loading} onClick={() => void loadPage(accountId, currentFolderId, nextToken)}>Load more</button>}</div><aside className="border-l border-line p-3">{selectedFile ? <><div className="flex h-28 flex-col items-center justify-center rounded-lg border border-line bg-slate-50"><Folder className="h-12 w-12 fill-blue-400 text-blue-500" /><b className="mt-2 break-all text-center text-sm">{selectedFile.name}</b><span className="text-xs text-slate-600">{selectedFile.mime_type === GOOGLE_FOLDER_MIME ? "Folder" : "File"}</span></div><dl className="mt-4 space-y-3 text-xs"><div><dt className="font-semibold">Location</dt><dd>Google Drive</dd></div><div><dt className="font-semibold">Modified</dt><dd>{formatModified(selectedFile.modified_time)}</dd></div><div><dt className="font-semibold">Size</dt><dd>{selectedFile.mime_type === GOOGLE_FOLDER_MIME ? "-" : formatBytes(selectedFile.size)}</dd></div></dl></> : <p className="p-3 text-xs text-slate-600">Select a file to view details.</p>}<div className="mt-5 flex items-center gap-3 rounded-lg border border-line bg-slate-50 p-3 text-xs"><LockKeyhole size={17} /><span><b className="block">Encrypted</b>No</span><Info className="ml-auto" size={15} /></div></aside></div>}
+  </PageFrame>;
+}
+
 function PageFrame({ title, subtitle, toolbar, children }: { title: string; subtitle?: string; toolbar?: React.ReactNode; children: React.ReactNode }) { return <main className="flex min-w-0 flex-1 flex-col"><header className="flex min-h-20 items-center justify-between gap-3 border-b border-line px-5"><div><h1 className="text-2xl font-bold tracking-tight">{title}</h1>{subtitle && <p className="mt-1 text-sm text-slate-700">{subtitle}</p>}</div>{toolbar && <div className="flex flex-wrap items-center justify-end gap-2">{toolbar}</div>}</header><div className="min-w-0 p-5">{children}</div></main>; }
 
-export function App() { const [page, setPage] = useState<Page>("Overview"); return <div className="flex min-h-screen bg-white"><Sidebar page={page} setPage={setPage} />{page === "Overview" && <Overview />}{page === "Files" && <Files />}{page === "Transfers" && <Transfers />}{page === "Sync" && <Sync />}{page === "Accounts" && <Accounts />}</div>; }
+export function App() { const [page, setPage] = useState<Page>("Overview"); return <div className="flex min-h-screen bg-white"><Sidebar page={page} setPage={setPage} />{page === "Overview" && <Overview />}{page === "Files" && (isTauri ? <GoogleFiles onOpenAccounts={() => setPage("Accounts")} /> : <Files />)}{page === "Transfers" && <Transfers />}{page === "Sync" && <Sync />}{page === "Accounts" && <Accounts />}</div>; }
