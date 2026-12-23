@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import logoText from "./assets/DockDrive-LogoText.png";
 import {
   ArrowDown, ArrowLeft, ArrowUp, Check, ChevronDown, Cloud, Download, Eye, File, Folder, Grid2X2, HardDrive,
   Info, LayoutDashboard, List, LockKeyhole, MoreHorizontal, Music2, Pause, Pencil, Play, Plus,
@@ -22,7 +23,7 @@ const providers = [
 
 function Sidebar({ page, setPage }: { page: Page; setPage: (page: Page) => void }) {
   return <aside className="flex w-56 shrink-0 flex-col border-r border-line bg-panel px-3 py-5">
-    <div className="mb-7 flex items-center gap-2 px-3 text-xl font-bold tracking-tight"><Cloud className="h-7 w-7 text-blue-600" />Dock Drive</div>
+    <div className="mb-7 px-3"><img src={logoText} alt="Dock Drive" className="h-10 w-auto" /></div>
     <nav className="space-y-1">{nav.map(([name, Icon]) => <button key={name} onClick={() => name !== "Settings" && setPage(name)} className={`nav-item ${page === name ? "active" : ""}`}><Icon size={17} />{name}</button>)}</nav>
     <div className="mt-auto flex items-center gap-2 px-3 text-xs text-slate-600"><span className="h-2.5 w-2.5 rounded-full bg-emerald-500" />Local Server Connected</div>
   </aside>;
