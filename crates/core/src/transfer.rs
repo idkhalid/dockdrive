@@ -6,6 +6,13 @@ use std::{
 };
 use tokio::io::AsyncRead;
 
+pub mod job;
+
+pub use job::{
+    TransferCheckpoint, TransferJob, TransferJobError, TransferLocation, TransferOperation,
+    TransferStateError, TransferStatus,
+};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedDownload {
     pub file_name: String,
