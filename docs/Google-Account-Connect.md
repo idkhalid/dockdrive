@@ -12,6 +12,36 @@ npm run tauri dev
 
 Use a Google OAuth **Desktop app** client. The client secret is read only from the runtime environment, never embedded, logged, or stored. Google requires it for this configured client.
 
+## Scopes
+
+The default is least-privilege `drive.file`, which only exposes files created or opened by DockDrive. Configure scopes without code changes through `DOCKDRIVE_GOOGLE_SCOPES`; `openid` and `email` are added automatically.
+
+Default:
+
+```powershell
+$env:DOCKDRIVE_GOOGLE_SCOPES = "https://www.googleapis.com/auth/drive.file"
+```
+
+Show existing Drive files and keep app-created write access:
+
+```powershell
+$env:DOCKDRIVE_GOOGLE_SCOPES = "https://www.googleapis.com/auth/drive.file,https://www.googleapis.com/auth/drive.readonly"
+```
+
+Full Drive access:
+
+```powershell
+$env:DOCKDRIVE_GOOGLE_SCOPES = "https://www.googleapis.com/auth/drive"
+```
+
+After changing scopes:
+
+- Add the same scopes under Google Cloud Console OAuth consent screen Data Access.
+- Complete Google verification first if required for the broader scope.
+- Disconnect existing accounts in DockDrive, then Add Account again to re-consent.
+
+Only the allowlisted scopes above are accepted. The frontend cannot change scopes.
+
 ## Flow
 
 - The Accounts screen does not start OAuth automatically.

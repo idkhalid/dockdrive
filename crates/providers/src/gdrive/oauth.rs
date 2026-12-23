@@ -15,12 +15,22 @@ const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const REVOCATION_URL: &str = "https://oauth2.googleapis.com/revoke";
 const CALLBACK_PATH: &str = "/oauth2/callback";
 const DRIVE_FILE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
+const DRIVE_READONLY_SCOPE: &str = "https://www.googleapis.com/auth/drive.readonly";
+const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive";
 const OPENID_SCOPE: &str = "openid";
 const EMAIL_SCOPE: &str = "email";
+const ALLOWED_SCOPES: &[&str] = &[
+    DRIVE_FILE_SCOPE,
+    DRIVE_READONLY_SCOPE,
+    DRIVE_SCOPE,
+    OPENID_SCOPE,
+    EMAIL_SCOPE,
+];
 
 pub struct GoogleOAuthFlow {
     client_id: String,
     client_secret: Option<String>,
+    scopes: Vec<String>,
     active: Option<GoogleOAuthTransaction>,
 }
 
@@ -28,6 +38,22 @@ impl GoogleOAuthFlow {
     pub fn new(
         client_id: impl Into<String>,
         client_secret: Option<String>,
+    ) -> Result<Self, OAuthError> {
+        Self::with_scopes(
+            client_id,
+            client_secret,
+            vec![
+                DRIVE_FILE_SCOPE.to_owned(),
+                OPENID_SCOPE.to_owned(),
+                EMAIL_SCOPE.to_owned(),
+            ],
+        )
+    }
+
+    pub fn with_scopes(
+        client_id: impl Into<String>,
+        client_secret: Option<String>,
+        scopes: Vec<String>,
     ) -> Result<Self, OAuthError> {
         let client_id = client_id.into();
         if client_id.is_empty() || client_id.len() > 256 {
@@ -37,6 +63,7 @@ impl GoogleOAuthFlow {
         Ok(Self {
             client_id,
             client_secret,
+            scopes: normalize_scopes(scopes)?,
             active: None,
         })
     }
@@ -63,11 +90,11 @@ impl GoogleOAuthFlow {
             RedirectUrl::new(redirect_url.clone()).map_err(|_| OAuthError::LoopbackBind)?,
         );
         let (pkce_challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
-        let (authorization_url, state) = client
-            .authorize_url(CsrfToken::new_random)
-            .add_scope(Scope::new(DRIVE_FILE_SCOPE.to_owned()))
-            .add_scope(Scope::new(OPENID_SCOPE.to_owned()))
-            .add_scope(Scope::new(EMAIL_SCOPE.to_owned()))
+        let mut request = client.authorize_url(CsrfToken::new_random);
+        for scope in &self.scopes {
+            request = request.add_scope(Scope::new(scope.clone()));
+        }
+        let (authorization_url, state) = request
             .add_extra_param("access_type", "offline")
             .add_extra_param("prompt", "consent")
             .set_pkce_challenge(pkce_challenge)
@@ -77,6 +104,7 @@ impl GoogleOAuthFlow {
             listener,
             client_id: self.client_id.clone(),
             client_secret: self.client_secret.clone(),
+            scopes: self.scopes.clone(),
             authorization_url,
             redirect_url,
             state: state.secret().to_owned(),
@@ -114,6 +142,7 @@ pub struct GoogleOAuthTransaction {
     listener: TcpListener,
     client_id: String,
     client_secret: Option<String>,
+    scopes: Vec<String>,
     authorization_url: Url,
     redirect_url: String,
     state: String,
@@ -232,6 +261,7 @@ impl GoogleOAuthTransaction {
                 error.error_description.as_deref(),
                 &self.client_id,
                 &self.redirect_url,
+                &self.scopes,
             );
             return Err(OAuthError::TokenExchangeRejected);
         }
@@ -297,6 +327,31 @@ pub fn revoke_refresh_token(refresh_token: &str) -> Result<(), OAuthError> {
     Ok(())
 }
 
+fn normalize_scopes(scopes: Vec<String>) -> Result<Vec<String>, OAuthError> {
+    let mut normalized = Vec::new();
+    for scope in scopes {
+        let scope = scope.trim();
+        if scope.is_empty() {
+            continue;
+        }
+        if !ALLOWED_SCOPES.contains(&scope) {
+            return Err(OAuthError::InvalidScope);
+        }
+        if !normalized.iter().any(|existing| existing == scope) {
+            normalized.push(scope.to_owned());
+        }
+    }
+    if normalized.is_empty() {
+        return Err(OAuthError::InvalidScope);
+    }
+    for required in [OPENID_SCOPE, EMAIL_SCOPE] {
+        if !normalized.iter().any(|scope| scope == required) {
+            normalized.push(required.to_owned());
+        }
+    }
+    Ok(normalized)
+}
+
 fn set_once(slot: &mut Option<String>, value: String) -> Result<(), OAuthError> {
     if slot.replace(value).is_some() {
         return Err(OAuthError::InvalidCallback);
@@ -330,10 +385,16 @@ fn log_token_exchange_diagnostic(
     description: Option<&str>,
     client_id: &str,
     redirect_uri: &str,
+    scopes: &[String],
 ) {
     let project_prefix = client_id.split('-').next().unwrap_or("unknown");
+    let scopes = scopes
+        .iter()
+        .map(|scope| scope.rsplit('/').next().unwrap_or(scope))
+        .collect::<Vec<_>>()
+        .join(",");
     eprintln!(
-        "oauth_diagnostic stage=token_exchange http_status={status} oauth_error={} oauth_error_description={} client_project_prefix={project_prefix} client_flow=public_desktop_request_body scopes=drive.file,openid,email redirect_uri={redirect_uri} pkce_method=S256 client_id_present=true code_present=true redirect_uri_present=true code_verifier_present=true grant_type=authorization_code",
+        "oauth_diagnostic stage=token_exchange http_status={status} oauth_error={} oauth_error_description={} client_project_prefix={project_prefix} client_flow=public_desktop_request_body scopes={scopes} redirect_uri={redirect_uri} pkce_method=S256 client_id_present=true code_present=true redirect_uri_present=true code_verifier_present=true grant_type=authorization_code",
         error.unwrap_or("unavailable"),
         description.unwrap_or("unavailable"),
     );
@@ -348,6 +409,8 @@ pub struct OAuthCallback {
 pub enum OAuthError {
     #[error("Google OAuth client ID is invalid")]
     InvalidClientId,
+    #[error("Google OAuth scope configuration is invalid")]
+    InvalidScope,
     #[error("an OAuth transaction is already active")]
     TransactionActive,
     #[error("no OAuth transaction is active")]
@@ -396,6 +459,45 @@ mod tests {
             transaction.local_addr().unwrap().ip().to_string(),
             "127.0.0.1"
         );
+    }
+
+    #[test]
+    fn configured_scope_is_used_and_identity_scopes_are_kept() {
+        let mut flow = GoogleOAuthFlow::with_scopes(
+            CLIENT_ID,
+            None,
+            vec!["https://www.googleapis.com/auth/drive.readonly".to_owned()],
+        )
+        .unwrap();
+        let transaction = flow.begin().unwrap();
+        let scope = transaction
+            .authorization_url()
+            .query_pairs()
+            .find(|(key, _)| key == "scope")
+            .unwrap()
+            .1
+            .into_owned();
+
+        assert!(scope.contains("https://www.googleapis.com/auth/drive.readonly"));
+        assert!(scope.contains("openid"));
+        assert!(scope.contains("email"));
+        assert!(!scope.contains("auth/drive.file"));
+    }
+
+    #[test]
+    fn unknown_or_empty_scope_configuration_is_rejected() {
+        assert!(matches!(
+            GoogleOAuthFlow::with_scopes(
+                CLIENT_ID,
+                None,
+                vec!["https://www.googleapis.com/auth/gmail.readonly".to_owned()],
+            ),
+            Err(OAuthError::InvalidScope)
+        ));
+        assert!(matches!(
+            GoogleOAuthFlow::with_scopes(CLIENT_ID, None, Vec::new()),
+            Err(OAuthError::InvalidScope)
+        ));
     }
 
     #[test]

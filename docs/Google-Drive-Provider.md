@@ -10,6 +10,8 @@
 - Creates folders and uploads local files with resumable uploads streamed from disk in bounded chunks.
 - Opens the native file picker from Rust so the frontend never supplies arbitrary local paths.
 - Reads Google Drive storage quota (`about.get`) for the Overview dashboard.
+- Renames files/folders and moves them to Google Drive trash; trash requires explicit confirmation naming the item.
+- Files rows expose a right-click context menu with Download (files only), Rename, and Delete.
 
 ## Security
 
@@ -22,7 +24,7 @@
 
 ## IPC and UI
 
-- `list_google_folder`, `create_google_folder`, `upload_google_file`, `download_google_file`, and `get_google_storage_quota` expose narrow commands to the desktop frontend.
+- `list_google_folder`, `create_google_folder`, `rename_google_file`, `trash_google_file`, `upload_google_file`, `download_google_file`, and `get_google_storage_quota` expose narrow commands to the desktop frontend.
 - Desktop Overview shows live remaining and total storage for every connected Google account, refreshes on focus, every 60 seconds, or manually; without a connected account it shows "No account connected".
 - Files in the Tauri app shows the connected Google Drive root, account selector, folder navigation with breadcrumb, search, pagination, metadata details, folder creation, upload, and binary file download.
 - Folder and file identifiers from the frontend are validated before use in Drive requests.
@@ -31,4 +33,4 @@
 
 ## Scope
 
-Google Docs/Sheets/Slides export, rename, delete, and range reads are not implemented.
+Google Docs/Sheets/Slides export and range reads are not implemented.

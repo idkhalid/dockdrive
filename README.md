@@ -65,7 +65,7 @@ $env:DOCKDRIVE_GOOGLE_CLIENT_SECRET = "client-secret-from-google-oauth-json"
 npm run tauri dev
 ```
 
-The client secret is runtime configuration only. Do not commit it, store it in SQLite, or put it in frontend code. See [`docs/Google-Account-Connect.md`](docs/Google-Account-Connect.md).
+The client secret is runtime configuration only. Do not commit it, store it in SQLite, or put it in frontend code. Optional `DOCKDRIVE_GOOGLE_SCOPES` switches allowlisted scopes after verification without code changes; default remains `drive.file`. See [`docs/Google-Account-Connect.md`](docs/Google-Account-Connect.md).
 
 ## Verification
 
@@ -98,10 +98,10 @@ docs/                        Implementation notes and UI reference mockup
 
 - In the Tauri app, Overview shows live remaining and total storage for every connected Google Drive account, or "No account connected"; Telegram and Local remain unconnected.
 - Transfers and sync use static UI data; browser preview retains mock overview data.
-- In the Tauri app, Files lists Google Drive metadata for a connected account with folder navigation, breadcrumb, search, pagination, file details, folder creation, streamed uploads from the native file picker, and streamed binary downloads to the OS Downloads folder. Browser preview retains mock file data.
+- In the Tauri app, Files lists Google Drive metadata for a connected account with folder navigation, breadcrumb, search, pagination, file details, folder creation, right-click Download/Rename/Delete menu, confirmed move-to-trash, streamed uploads from the native file picker, and streamed binary downloads to the OS Downloads folder. Browser preview retains mock file data.
 - Google Drive account connection uses explicit user action, system browser, PKCE S256, a loopback callback, token exchange, OS credential vault storage, SQLite metadata, and revocation on disconnect.
 - Refresh tokens do not enter the frontend and are not written to SQLite.
-- Google Docs export, rename, and delete remain unimplemented. Telegram, local provider access, persistent transfer queue, sync execution, encryption, and WebDAV also remain unimplemented.
+- Google Docs export and range reads remain unimplemented. Telegram, local provider access, persistent transfer queue, sync execution, encryption, and WebDAV also remain unimplemented.
 
 Backend features must follow the architecture and security requirements in `AGENTS.md`.
 

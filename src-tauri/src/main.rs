@@ -159,6 +159,41 @@ async fn create_google_folder(
 }
 
 #[tauri::command]
+async fn rename_google_file(
+    state: State<'_, AppState>,
+    account_id: String,
+    file_id: String,
+    name: String,
+) -> Result<DriveFileResponse, String> {
+    let client = google_client(&state, &account_id)?;
+    let file = tauri::async_runtime::spawn_blocking(move || client.rename_file(&file_id, &name))
+        .await
+        .map_err(|_| "Google Drive rename failed".to_owned())?
+        .map_err(|error| match error {
+            GoogleDriveError::InvalidName => "File name is invalid".to_owned(),
+            GoogleDriveError::InvalidId => "File identifier is invalid".to_owned(),
+            _ => "Google Drive rename failed".to_owned(),
+        })?;
+    Ok(drive_file_response(file))
+}
+
+#[tauri::command]
+async fn trash_google_file(
+    state: State<'_, AppState>,
+    account_id: String,
+    file_id: String,
+) -> Result<(), String> {
+    let client = google_client(&state, &account_id)?;
+    tauri::async_runtime::spawn_blocking(move || client.trash_file(&file_id))
+        .await
+        .map_err(|_| "Google Drive delete failed".to_owned())?
+        .map_err(|error| match error {
+            GoogleDriveError::InvalidId => "File identifier is invalid".to_owned(),
+            _ => "Google Drive delete failed".to_owned(),
+        })
+}
+
+#[tauri::command]
 async fn upload_google_file(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -274,8 +309,18 @@ fn list_google_accounts(state: State<'_, AppState>) -> Result<Vec<AccountRespons
 fn connect_google_drive(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let client_id = env::var("DOCKDRIVE_GOOGLE_CLIENT_ID").map_err(|_| "Google OAuth is not configured. Set DOCKDRIVE_GOOGLE_CLIENT_ID before starting Dock Drive.".to_owned())?;
     let client_secret = env::var("DOCKDRIVE_GOOGLE_CLIENT_SECRET").ok();
-    let mut flow = GoogleOAuthFlow::new(client_id, client_secret)
-        .map_err(|_| "Google OAuth configuration is invalid".to_owned())?;
+    let scopes = env::var("DOCKDRIVE_GOOGLE_SCOPES").ok().map(|value| {
+        value
+            .split(|character: char| character == ',' || character.is_whitespace())
+            .filter(|scope| !scope.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    });
+    let mut flow = match scopes {
+        Some(scopes) => GoogleOAuthFlow::with_scopes(client_id, client_secret, scopes),
+        None => GoogleOAuthFlow::new(client_id, client_secret),
+    }
+    .map_err(|error| format!("Google OAuth configuration is invalid: {error}"))?;
     let authorization_url = flow
         .begin()
         .map_err(|_| "Google authorization could not be started".to_owned())?
@@ -390,6 +435,8 @@ fn main() {
             get_google_storage_quota,
             list_google_folder,
             create_google_folder,
+            rename_google_file,
+            trash_google_file,
             upload_google_file,
             download_google_file,
             connect_google_drive,
