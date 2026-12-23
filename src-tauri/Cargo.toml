@@ -12,5 +12,6 @@ tauri = { version = "2", features = [] }
 dockdrive-core = { path = "../crates/core" }
 dockdrive-providers = { path = "../crates/providers" }
 tauri-plugin-opener = "2"
+tauri-plugin-dialog = "2"
 serde.workspace = true
 uuid.workspace = true

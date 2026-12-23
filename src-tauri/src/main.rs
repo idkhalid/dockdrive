@@ -1,9 +1,10 @@
 use dockdrive_core::{
     db::{Account, Database},
-    vault::{KeyringVault, SecretId, Vault},
+    transfer::{save_download, TransferError},
+    vault::{KeyringVault, SecretId, Vault, VaultError},
 };
 use dockdrive_providers::gdrive::{
-    api::{FilePage, GoogleDriveClient},
+    api::{DriveFile, FilePage, GoogleDriveClient, GoogleDriveError},
     oauth::{revoke_refresh_token, GoogleOAuthFlow},
 };
 use std::{
@@ -11,6 +12,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 use uuid::Uuid;
 
@@ -46,6 +48,50 @@ struct FilePageResponse {
     files: Vec<DriveFileResponse>,
 }
 
+#[derive(serde::Serialize)]
+struct DownloadResponse {
+    file_name: String,
+    size: u64,
+}
+
+fn google_refresh_token(state: &AppState, account_id: &str) -> Result<String, String> {
+    let reference = state
+        .database
+        .lock()
+        .map_err(|_| "Account database is unavailable".to_owned())?
+        .google_credential_reference(account_id)
+        .map_err(|_| "Account database is unavailable".to_owned())?
+        .ok_or_else(|| "Account was not found".to_owned())?;
+    let secret_id = SecretId::parse(reference)
+        .map_err(|_| "Stored credential reference is invalid".to_owned())?;
+    KeyringVault.load(&secret_id).map_err(map_vault_load_error)
+}
+
+fn map_vault_load_error(error: VaultError) -> String {
+    match error {
+        VaultError::NotFound => {
+            "Stored Google credentials were not found. Disconnect and reconnect the account."
+                .to_owned()
+        }
+        VaultError::InvalidSecretId => "Stored credential reference is invalid".to_owned(),
+        VaultError::Locked | VaultError::Unavailable => {
+            "Credential vault is locked or unavailable".to_owned()
+        }
+    }
+}
+
+fn google_client(state: &AppState, account_id: &str) -> Result<GoogleDriveClient, String> {
+    let refresh_token = google_refresh_token(state, account_id)?;
+    let client_id = env::var("DOCKDRIVE_GOOGLE_CLIENT_ID")
+        .map_err(|_| "Google OAuth is not configured".to_owned())?;
+    let client_secret = env::var("DOCKDRIVE_GOOGLE_CLIENT_SECRET").ok();
+    Ok(GoogleDriveClient::new(
+        client_id,
+        client_secret,
+        refresh_token,
+    ))
+}
+
 #[tauri::command]
 async fn list_google_folder(
     state: State<'_, AppState>,
@@ -53,25 +99,119 @@ async fn list_google_folder(
     folder_id: Option<String>,
     page_token: Option<String>,
 ) -> Result<FilePageResponse, String> {
-    let reference = state
-        .database
-        .lock()
-        .map_err(|_| "Account database is unavailable".to_owned())?
-        .google_credential_reference(&account_id)
-        .map_err(|_| "Account database is unavailable".to_owned())?
-        .ok_or_else(|| "Account was not found".to_owned())?;
-    let secret_id = SecretId::parse(reference)
-        .map_err(|_| "Stored credential reference is invalid".to_owned())?;
-    let refresh_token = KeyringVault
-        .load(&secret_id)
-        .map_err(|_| "Credential vault is locked or unavailable".to_owned())?;
-    let client_id = env::var("DOCKDRIVE_GOOGLE_CLIENT_ID")
-        .map_err(|_| "Google OAuth is not configured".to_owned())?;
-    let client_secret = env::var("DOCKDRIVE_GOOGLE_CLIENT_SECRET").ok();
-    let page = GoogleDriveClient::new(client_id, client_secret, refresh_token)
-        .list_folder(folder_id.as_deref(), page_token.as_deref())
-        .map_err(|_| "Google Drive listing failed".to_owned())?;
+    let client = google_client(&state, &account_id)?;
+    let page = tauri::async_runtime::spawn_blocking(move || {
+        client.list_folder(folder_id.as_deref(), page_token.as_deref())
+    })
+    .await
+    .map_err(|_| "Google Drive listing failed".to_owned())?
+    .map_err(|_| "Google Drive listing failed".to_owned())?;
     Ok(file_page_response(page))
+}
+
+#[tauri::command]
+async fn create_google_folder(
+    state: State<'_, AppState>,
+    account_id: String,
+    parent_id: Option<String>,
+    name: String,
+) -> Result<DriveFileResponse, String> {
+    let client = google_client(&state, &account_id)?;
+    let file = tauri::async_runtime::spawn_blocking(move || {
+        client.create_folder(parent_id.as_deref(), &name)
+    })
+    .await
+    .map_err(|_| "Google Drive folder creation failed".to_owned())?
+    .map_err(|error| match error {
+        GoogleDriveError::InvalidName => "Folder name is invalid".to_owned(),
+        GoogleDriveError::InvalidId => "Folder location is invalid".to_owned(),
+        _ => "Google Drive folder creation failed".to_owned(),
+    })?;
+    Ok(drive_file_response(file))
+}
+
+#[tauri::command]
+async fn upload_google_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    account_id: String,
+    parent_id: Option<String>,
+) -> Result<Option<DriveFileResponse>, String> {
+    let client = google_client(&state, &account_id)?;
+    let picker_app = app.clone();
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        picker_app.dialog().file().blocking_pick_file()
+    })
+    .await
+    .map_err(|_| "File picker could not be opened".to_owned())?;
+    let Some(file_path) = picked else {
+        return Ok(None);
+    };
+    let path = file_path
+        .into_path()
+        .map_err(|_| "Selected file path is invalid".to_owned())?;
+    let metadata = fs::metadata(&path).map_err(|_| "Selected file could not be read".to_owned())?;
+    if !metadata.is_file() {
+        return Err("Selected item is not a file".to_owned());
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "Selected file name is invalid".to_owned())?
+        .to_owned();
+    let size = metadata.len();
+    let file = tauri::async_runtime::spawn_blocking(move || {
+        client.upload_file(parent_id.as_deref(), &path, &file_name, size)
+    })
+    .await
+    .map_err(|_| "Google Drive upload failed".to_owned())?
+    .map_err(|error| match error {
+        GoogleDriveError::InvalidName => "File name is invalid".to_owned(),
+        GoogleDriveError::InvalidId => "Upload folder is invalid".to_owned(),
+        GoogleDriveError::UploadSession => "Google Drive upload session failed".to_owned(),
+        _ => "Google Drive upload failed".to_owned(),
+    })?;
+    Ok(Some(drive_file_response(file)))
+}
+
+fn drive_file_response(file: DriveFile) -> DriveFileResponse {
+    DriveFileResponse {
+        id: file.id,
+        name: file.name,
+        mime_type: file.mime_type,
+        size: file.size,
+        modified_time: file.modified_time,
+    }
+}
+
+#[tauri::command]
+async fn download_google_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    account_id: String,
+    file_id: String,
+    file_name: String,
+) -> Result<DownloadResponse, String> {
+    let client = google_client(&state, &account_id)?;
+    let directory = app
+        .path()
+        .download_dir()
+        .map_err(|_| "Downloads folder is unavailable".to_owned())?;
+    let saved = tauri::async_runtime::spawn_blocking(move || {
+        save_download(&directory, &file_name, |writer| {
+            client.download_file(&file_id, writer)
+        })
+    })
+    .await
+    .map_err(|_| "Google Drive download failed".to_owned())?
+    .map_err(|error| match error {
+        TransferError::Io(_) => "Downloads folder could not be written",
+        TransferError::Write(_) => "Google Drive download failed",
+    })?;
+    Ok(DownloadResponse {
+        file_name: saved.file_name,
+        size: saved.size,
+    })
 }
 
 fn file_page_response(page: FilePage) -> FilePageResponse {
@@ -146,14 +286,18 @@ fn disconnect_google_drive(state: State<'_, AppState>, account_id: String) -> Re
     let vault = KeyringVault;
     let secret_id = SecretId::parse(reference)
         .map_err(|_| "Stored credential reference is invalid".to_owned())?;
-    let refresh_token = vault
-        .load(&secret_id)
-        .map_err(|_| "Credential vault is locked or unavailable".to_owned())?;
-    revoke_refresh_token(&refresh_token)
-        .map_err(|_| "Google token revocation failed. Account remains connected.".to_owned())?;
-    vault
-        .remove(&secret_id)
-        .map_err(|_| "Google token was revoked but credential cleanup failed".to_owned())?;
+    let refresh_token = match vault.load(&secret_id) {
+        Ok(token) => Some(token),
+        Err(VaultError::NotFound) => None,
+        Err(_) => return Err("Credential vault is locked or unavailable".to_owned()),
+    };
+    if let Some(refresh_token) = refresh_token {
+        revoke_refresh_token(&refresh_token)
+            .map_err(|_| "Google token revocation failed. Account remains connected.".to_owned())?;
+        vault
+            .remove(&secret_id)
+            .map_err(|_| "Google token was revoked but credential cleanup failed".to_owned())?;
+    }
     database
         .delete_google_account(&account_id)
         .map_err(|_| "Account removal failed".to_owned())
@@ -203,6 +347,7 @@ fn account_response(account: Account) -> AccountResponse {
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             fs::create_dir_all(&data_dir)?;
@@ -215,6 +360,9 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             list_google_accounts,
             list_google_folder,
+            create_google_folder,
+            upload_google_file,
+            download_google_file,
             connect_google_drive,
             disconnect_google_drive
         ])

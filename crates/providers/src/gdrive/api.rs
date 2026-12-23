@@ -1,8 +1,16 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::File,
+    io::{Read, Write},
+    path::Path,
+};
 use url::Url;
 
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const FILES_URL: &str = "https://www.googleapis.com/drive/v3/files";
+const UPLOAD_URL: &str = "https://www.googleapis.com/upload/drive/v3/files";
+const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
+const OCTET_STREAM: &str = "application/octet-stream";
 
 pub struct GoogleDriveClient {
     client_id: String,
@@ -26,8 +34,128 @@ impl GoogleDriveClient {
         folder_id: Option<&str>,
         page_token: Option<&str>,
     ) -> Result<FilePage, GoogleDriveError> {
-        let folder_id = validate_folder_id(folder_id.unwrap_or("root"))?;
+        let folder_id = validate_drive_id(folder_id.unwrap_or("root"))?;
         list_files(&self.refresh_access_token()?, folder_id, 100, page_token)
+    }
+
+    pub fn download_file<W: Write>(
+        &self,
+        file_id: &str,
+        output: &mut W,
+    ) -> Result<u64, GoogleDriveError> {
+        let file_id = validate_drive_id(file_id)?;
+        let mut url = Url::parse(FILES_URL).expect("Google Drive files URL is valid");
+        url.path_segments_mut()
+            .map_err(|_| GoogleDriveError::InvalidId)?
+            .push(file_id);
+        url.query_pairs_mut().append_pair("alt", "media");
+        let mut response = reqwest::blocking::Client::new()
+            .get(url)
+            .bearer_auth(self.refresh_access_token()?)
+            .send()
+            .map_err(|_| GoogleDriveError::Request)?;
+        if !response.status().is_success() {
+            return Err(GoogleDriveError::Request);
+        }
+
+        let mut buffer = [0_u8; 64 * 1024];
+        let mut total = 0_u64;
+        loop {
+            let read = response
+                .read(&mut buffer)
+                .map_err(|_| GoogleDriveError::Request)?;
+            if read == 0 {
+                break;
+            }
+            output
+                .write_all(&buffer[..read])
+                .map_err(|_| GoogleDriveError::Request)?;
+            total += read as u64;
+        }
+        Ok(total)
+    }
+
+    pub fn create_folder(
+        &self,
+        parent_id: Option<&str>,
+        name: &str,
+    ) -> Result<DriveFile, GoogleDriveError> {
+        let parent_id = validate_drive_id(parent_id.unwrap_or("root"))?;
+        let name = validate_name(name)?;
+        let mut url = Url::parse(FILES_URL).expect("Google Drive files URL is valid");
+        url.query_pairs_mut()
+            .append_pair("fields", "id,name,mimeType,size,modifiedTime");
+        let metadata = FileMetadata {
+            name: &name,
+            mime_type: FOLDER_MIME,
+            parents: vec![parent_id],
+        };
+        let response = reqwest::blocking::Client::new()
+            .post(url)
+            .bearer_auth(self.refresh_access_token()?)
+            .json(&metadata)
+            .send()
+            .map_err(|_| GoogleDriveError::Request)?;
+        if !response.status().is_success() {
+            return Err(GoogleDriveError::Request);
+        }
+        response
+            .json::<FileResponse>()
+            .map_err(|_| GoogleDriveError::Request)
+            .map(FileResponse::into_drive_file)
+    }
+
+    pub fn upload_file(
+        &self,
+        parent_id: Option<&str>,
+        file_path: &Path,
+        file_name: &str,
+        size: u64,
+    ) -> Result<DriveFile, GoogleDriveError> {
+        let parent_id = validate_drive_id(parent_id.unwrap_or("root"))?;
+        let name = validate_name(file_name)?;
+        let mut url = Url::parse(UPLOAD_URL).expect("Google Drive upload URL is valid");
+        {
+            let mut query = url.query_pairs_mut();
+            query.append_pair("uploadType", "resumable");
+            query.append_pair("fields", "id,name,mimeType,size,modifiedTime");
+        }
+        let metadata = FileMetadata {
+            name: &name,
+            mime_type: OCTET_STREAM,
+            parents: vec![parent_id],
+        };
+        let session = reqwest::blocking::Client::new()
+            .post(url)
+            .bearer_auth(self.refresh_access_token()?)
+            .header("X-Upload-Content-Type", OCTET_STREAM)
+            .header("X-Upload-Content-Length", size.to_string())
+            .json(&metadata)
+            .send()
+            .map_err(|_| GoogleDriveError::Request)?;
+        if !session.status().is_success() {
+            return Err(GoogleDriveError::Request);
+        }
+        let location = session
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .ok_or(GoogleDriveError::UploadSession)?
+            .to_owned();
+        let file = File::open(file_path).map_err(|_| GoogleDriveError::Request)?;
+        let response = reqwest::blocking::Client::new()
+            .put(location)
+            .header(reqwest::header::CONTENT_TYPE, OCTET_STREAM)
+            .body(reqwest::blocking::Body::sized(file, size))
+            .send()
+            .map_err(|_| GoogleDriveError::Request)?;
+        if !response.status().is_success() {
+            return Err(GoogleDriveError::Request);
+        }
+        response
+            .json::<FileResponse>()
+            .map_err(|_| GoogleDriveError::Request)
+            .map(FileResponse::into_drive_file)
     }
 
     fn refresh_access_token(&self) -> Result<String, GoogleDriveError> {
@@ -58,16 +186,30 @@ impl GoogleDriveClient {
     }
 }
 
-fn validate_folder_id(folder_id: &str) -> Result<&str, GoogleDriveError> {
-    if folder_id.is_empty()
-        || folder_id.len() > 256
-        || !folder_id
+fn validate_drive_id(value: &str) -> Result<&str, GoogleDriveError> {
+    if value.is_empty()
+        || value.len() > 256
+        || !value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
     {
-        return Err(GoogleDriveError::InvalidFolderId);
+        return Err(GoogleDriveError::InvalidId);
     }
-    Ok(folder_id)
+    Ok(value)
+}
+
+fn validate_name(name: &str) -> Result<String, GoogleDriveError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > 255
+        || matches!(trimmed, "." | "..")
+        || trimmed
+            .chars()
+            .any(|character| character.is_control() || matches!(character, '/' | '\\'))
+    {
+        return Err(GoogleDriveError::InvalidName);
+    }
+    Ok(trimmed.to_owned())
 }
 
 fn list_files(
@@ -108,13 +250,7 @@ fn list_files(
         files: payload
             .files
             .into_iter()
-            .map(|file| DriveFile {
-                id: file.id,
-                name: file.name,
-                mime_type: file.mime_type,
-                size: file.size.and_then(|size| size.parse().ok()),
-                modified_time: file.modified_time,
-            })
+            .map(FileResponse::into_drive_file)
             .collect(),
     })
 }
@@ -151,12 +287,36 @@ struct FileResponse {
     size: Option<String>,
     modified_time: Option<String>,
 }
+
+impl FileResponse {
+    fn into_drive_file(self) -> DriveFile {
+        DriveFile {
+            id: self.id,
+            name: self.name,
+            mime_type: self.mime_type,
+            size: self.size.and_then(|size| size.parse().ok()),
+            modified_time: self.modified_time,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FileMetadata<'a> {
+    name: &'a str,
+    mime_type: &'a str,
+    parents: Vec<&'a str>,
+}
 #[derive(Debug, thiserror::Error)]
 pub enum GoogleDriveError {
     #[error("Google access token refresh failed")]
     TokenRefresh,
-    #[error("Google Drive folder identifier is invalid")]
-    InvalidFolderId,
+    #[error("Google Drive identifier is invalid")]
+    InvalidId,
+    #[error("Google Drive name is invalid")]
+    InvalidName,
+    #[error("Google Drive upload session was not created")]
+    UploadSession,
     #[error("Google Drive request failed")]
     Request,
 }
@@ -172,14 +332,44 @@ mod tests {
     }
 
     #[test]
-    fn folder_ids_reject_query_injection_and_traversal() {
-        assert!(validate_folder_id("root").is_ok());
-        assert!(validate_folder_id("folder_123-abc").is_ok());
+    fn drive_ids_reject_query_injection_and_traversal() {
+        assert!(validate_drive_id("root").is_ok());
+        assert!(validate_drive_id("folder_123-abc").is_ok());
         for value in ["", "root' or name contains '", "../root", "a/b", "a\\b"] {
             assert!(matches!(
-                validate_folder_id(value),
-                Err(GoogleDriveError::InvalidFolderId)
+                validate_drive_id(value),
+                Err(GoogleDriveError::InvalidId)
             ));
         }
+    }
+
+    #[test]
+    fn download_rejects_invalid_file_id_before_network_access() {
+        let client = GoogleDriveClient::new("client".to_owned(), None, "refresh".to_owned());
+        let mut output = Vec::new();
+        assert!(matches!(
+            client.download_file("../secret", &mut output),
+            Err(GoogleDriveError::InvalidId)
+        ));
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn create_and_upload_validate_inputs_before_network_access() {
+        let client = GoogleDriveClient::new("client".to_owned(), None, "refresh".to_owned());
+        for name in ["", "   ", "../evil", "a/b", "a\\b", "bad\0name"] {
+            assert!(matches!(
+                client.create_folder(None, name),
+                Err(GoogleDriveError::InvalidName)
+            ));
+            assert!(matches!(
+                client.upload_file(None, Path::new("missing"), name, 1),
+                Err(GoogleDriveError::InvalidName)
+            ));
+        }
+        assert!(matches!(
+            client.create_folder(Some("bad'id"), "folder"),
+            Err(GoogleDriveError::InvalidId)
+        ));
     }
 }

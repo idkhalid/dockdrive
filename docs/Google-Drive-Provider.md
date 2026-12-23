@@ -6,22 +6,27 @@
 - Validates `drive.file` access before a newly connected account is persisted.
 - Refreshes access tokens from the OS vault refresh token in Rust.
 - Supports paginated folder metadata listing at the provider boundary with validated folder IDs.
+- Streams binary downloads in bounded 64 KiB chunks to the OS Downloads folder through a synced temporary file and rename.
+- Creates folders and uploads local files with resumable uploads streamed from disk in bounded chunks.
+- Opens the native file picker from Rust so the frontend never supplies arbitrary local paths.
 
 ## Security
 
 - Access tokens are transient and never persisted.
 - Refresh tokens remain in the OS credential vault.
-- File contents are not loaded; only metadata fields are parsed.
+- Metadata listing parses metadata only. File contents are streamed only during an explicit download and never reach the frontend.
+- Download file names are sanitized; existing files are not overwritten and failed writes leave no partial file.
+- Folder names and Drive identifiers are validated before API requests. Selected upload files are read directly from the path returned by the native picker.
 - No provider token or credential reaches the frontend.
 
 ## IPC and UI
 
-- `list_google_folder` exposes paginated folder metadata to the desktop frontend.
-- Files in the Tauri app shows the connected Google Drive root, account selector, folder navigation with breadcrumb, search, pagination, and metadata details.
-- Folder identifiers from the frontend are validated before being used in Drive queries.
+- `list_google_folder`, `create_google_folder`, `upload_google_file`, and `download_google_file` expose narrow commands to the desktop frontend.
+- Files in the Tauri app shows the connected Google Drive root, account selector, folder navigation with breadcrumb, search, pagination, metadata details, folder creation, upload, and binary file download.
+- Folder and file identifiers from the frontend are validated before use in Drive requests.
 - Browser preview retains mock data because privileged commands are unavailable there.
-- New folder and Upload remain disabled until their Rust operations exist.
+- Files created or uploaded through DockDrive become visible under the `drive.file` scope.
 
 ## Scope
 
-Upload, delete, rename, streaming download, and range reads are not implemented.
+Google Docs/Sheets/Slides export, rename, delete, and range reads are not implemented.

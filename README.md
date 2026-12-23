@@ -97,10 +97,10 @@ docs/                        Implementation notes and UI reference mockup
 ## Current Scope
 
 - Dashboard, transfers, and sync use static UI data.
-- In the Tauri app, Files lists Google Drive metadata for a connected account with folder navigation, breadcrumb, search, pagination, and file details. Browser preview retains mock file data.
+- In the Tauri app, Files lists Google Drive metadata for a connected account with folder navigation, breadcrumb, search, pagination, file details, folder creation, streamed uploads from the native file picker, and streamed binary downloads to the OS Downloads folder. Browser preview retains mock file data.
 - Google Drive account connection uses explicit user action, system browser, PKCE S256, a loopback callback, token exchange, OS credential vault storage, SQLite metadata, and revocation on disconnect.
 - Refresh tokens do not enter the frontend and are not written to SQLite.
-- Google Drive upload, download, rename, and delete remain unimplemented. Telegram, local provider access, transfers, sync execution, encryption, and WebDAV also remain unimplemented.
+- Google Docs export, rename, and delete remain unimplemented. Telegram, local provider access, persistent transfer queue, sync execution, encryption, and WebDAV also remain unimplemented.
 
 Backend features must follow the architecture and security requirements in `AGENTS.md`.
 
