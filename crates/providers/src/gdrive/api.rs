@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::Path,
 };
 use url::Url;
@@ -40,20 +40,14 @@ impl GoogleDriveClient {
         list_files(&self.refresh_access_token()?, folder_id, 100, page_token)
     }
 
-    pub fn download_file<W: Write>(
-        &self,
-        file_id: &str,
-        output: &mut W,
-        mut on_progress: impl FnMut(u64, Option<u64>),
-        mut control: impl FnMut() -> Result<(), GoogleDriveError>,
-    ) -> Result<u64, GoogleDriveError> {
+    pub fn file_size(&self, file_id: &str) -> Result<Option<u64>, GoogleDriveError> {
         let file_id = validate_drive_id(file_id)?;
         let mut url = Url::parse(FILES_URL).expect("Google Drive files URL is valid");
         url.path_segments_mut()
             .map_err(|_| GoogleDriveError::InvalidId)?
             .push(file_id);
-        url.query_pairs_mut().append_pair("alt", "media");
-        let mut response = reqwest::blocking::Client::new()
+        url.query_pairs_mut().append_pair("fields", "size");
+        let response = reqwest::blocking::Client::new()
             .get(url)
             .bearer_auth(self.refresh_access_token()?)
             .send()
@@ -61,8 +55,86 @@ impl GoogleDriveClient {
         if !response.status().is_success() {
             return Err(GoogleDriveError::Request);
         }
+        #[derive(Deserialize)]
+        struct FileSize {
+            size: Option<String>,
+        }
+        let payload = response
+            .json::<FileSize>()
+            .map_err(|_| GoogleDriveError::Request)?;
+        Ok(payload.size.and_then(|size| size.parse::<u64>().ok()))
+    }
 
-        let total = response.content_length();
+    pub fn download_file<W: Write>(
+        &self,
+        file_id: &str,
+        output: &mut W,
+        on_progress: impl FnMut(u64, Option<u64>),
+        control: impl FnMut() -> Result<(), GoogleDriveError>,
+    ) -> Result<u64, GoogleDriveError> {
+        self.download_file_range(file_id, output, 0, None, on_progress, control)
+    }
+
+    pub fn download_file_range<W: Write>(
+        &self,
+        file_id: &str,
+        output: &mut W,
+        start: u64,
+        expected_total: Option<u64>,
+        mut on_progress: impl FnMut(u64, Option<u64>),
+        mut control: impl FnMut() -> Result<(), GoogleDriveError>,
+    ) -> Result<u64, GoogleDriveError> {
+        let file_id = validate_drive_id(file_id)?;
+        if start > 0 && expected_total.is_some_and(|total| start >= total) {
+            return Err(GoogleDriveError::Integrity);
+        }
+        let mut url = Url::parse(FILES_URL).expect("Google Drive files URL is valid");
+        url.path_segments_mut()
+            .map_err(|_| GoogleDriveError::InvalidId)?
+            .push(file_id);
+        url.query_pairs_mut().append_pair("alt", "media");
+        let mut request = reqwest::blocking::Client::new()
+            .get(url)
+            .bearer_auth(self.refresh_access_token()?);
+        if start > 0 {
+            request = request.header(reqwest::header::RANGE, format!("bytes={start}-"));
+        }
+        let mut response = request.send().map_err(|_| GoogleDriveError::Request)?;
+        let status = response.status();
+        let response_length = response.content_length();
+        let total = if start > 0 {
+            if status.as_u16() != 206 {
+                return Err(if status.as_u16() == 200 {
+                    GoogleDriveError::Integrity
+                } else {
+                    GoogleDriveError::Request
+                });
+            }
+            let content_range = response
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(parse_content_range)
+                .ok_or(GoogleDriveError::Integrity)?;
+            if content_range.0 != start {
+                return Err(GoogleDriveError::Integrity);
+            }
+            if expected_total.is_some_and(|expected| content_range.2 != Some(expected)) {
+                return Err(GoogleDriveError::Integrity);
+            }
+            content_range.2.or(expected_total)
+        } else {
+            if !status.is_success() {
+                return Err(GoogleDriveError::Request);
+            }
+            if expected_total
+                .is_some_and(|expected| response_length.is_some_and(|length| length != expected))
+            {
+                return Err(GoogleDriveError::Integrity);
+            }
+            response_length.or(expected_total)
+        };
+
         let mut buffer = [0_u8; 64 * 1024];
         let mut transferred = 0_u64;
         loop {
@@ -77,9 +149,12 @@ impl GoogleDriveClient {
                 .write_all(&buffer[..read])
                 .map_err(|_| GoogleDriveError::Request)?;
             transferred += read as u64;
-            on_progress(transferred, total);
+            on_progress(start + transferred, total);
         }
-        if total.is_some_and(|total| total != transferred) {
+        if expected_total.is_some_and(|expected| start.saturating_add(transferred) != expected) {
+            return Err(GoogleDriveError::Integrity);
+        }
+        if start == 0 && response_length.is_some_and(|length| length != transferred) {
             return Err(GoogleDriveError::Integrity);
         }
         Ok(transferred)
@@ -195,6 +270,24 @@ impl GoogleDriveClient {
         on_progress: impl FnMut(u64) + Send + 'static,
         before_read: impl FnMut() -> Result<(), ()> + Send + 'static,
     ) -> Result<DriveFile, GoogleDriveError> {
+        let session = self.create_upload_session(parent_id, file_name, size)?;
+        self.upload_to_session(
+            &session,
+            file_path,
+            file_name,
+            size,
+            0,
+            on_progress,
+            before_read,
+        )
+    }
+
+    pub fn create_upload_session(
+        &self,
+        parent_id: Option<&str>,
+        file_name: &str,
+        size: u64,
+    ) -> Result<String, GoogleDriveError> {
         let parent_id = validate_drive_id(parent_id.unwrap_or("root"))?;
         let name = validate_name(file_name)?;
         let mut url = Url::parse(UPLOAD_URL).expect("Google Drive upload URL is valid");
@@ -225,20 +318,110 @@ impl GoogleDriveClient {
             .and_then(|value| value.to_str().ok())
             .ok_or(GoogleDriveError::UploadSession)?
             .to_owned();
+        validate_upload_session_url(&location)?;
+        Ok(location)
+    }
+
+    pub fn query_upload(
+        &self,
+        session_url: &str,
+        total_size: u64,
+    ) -> Result<UploadCheck, GoogleDriveError> {
+        let url = validate_upload_session_url(session_url)?;
+        let response = reqwest::blocking::Client::new()
+            .put(url)
+            .header(
+                reqwest::header::CONTENT_RANGE,
+                format!("bytes */{total_size}"),
+            )
+            .header(reqwest::header::CONTENT_LENGTH, "0")
+            .send()
+            .map_err(|_| GoogleDriveError::Request)?;
+        let status = response.status().as_u16();
+        if status == 308 {
+            let offset = response
+                .headers()
+                .get(reqwest::header::RANGE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(parse_upload_range)
+                .map(|last| last.saturating_add(1))
+                .unwrap_or(0);
+            if offset > total_size {
+                return Err(GoogleDriveError::Integrity);
+            }
+            return Ok(UploadCheck::Incomplete { offset });
+        }
+        if status == 200 || status == 201 {
+            let file = response
+                .json::<FileResponse>()
+                .map_err(|_| GoogleDriveError::Request)?
+                .into_drive_file();
+            if file
+                .size
+                .is_some_and(|remote_size| remote_size != total_size)
+            {
+                return Err(GoogleDriveError::Integrity);
+            }
+            return Ok(UploadCheck::Complete(file));
+        }
+        if status == 404 || status == 410 {
+            return Ok(UploadCheck::Expired);
+        }
+        Err(GoogleDriveError::Request)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_to_session(
+        &self,
+        session_url: &str,
+        file_path: &Path,
+        file_name: &str,
+        size: u64,
+        start: u64,
+        on_progress: impl FnMut(u64) + Send + 'static,
+        before_read: impl FnMut() -> Result<(), ()> + Send + 'static,
+    ) -> Result<DriveFile, GoogleDriveError> {
+        validate_name(file_name)?;
+        if start > size {
+            return Err(GoogleDriveError::Integrity);
+        }
+        if start == size && size > 0 {
+            return Err(GoogleDriveError::UploadSession);
+        }
+        let url = validate_upload_session_url(session_url)?;
+        let metadata = std::fs::metadata(file_path).map_err(|_| GoogleDriveError::Request)?;
+        if metadata.len() != size {
+            return Err(GoogleDriveError::Integrity);
+        }
+        let mut file = File::open(file_path).map_err(|_| GoogleDriveError::Request)?;
+        file.seek(SeekFrom::Start(start))
+            .map_err(|_| GoogleDriveError::Request)?;
+        let remaining = size - start;
         let reader = ProgressReader {
-            inner: File::open(file_path).map_err(|_| GoogleDriveError::Request)?,
-            transferred: 0,
+            inner: file,
+            transferred: start,
             on_progress: Box::new(on_progress),
             before_read: Box::new(before_read),
         };
-        let response = reqwest::blocking::Client::new()
-            .put(location)
-            .header(reqwest::header::CONTENT_TYPE, OCTET_STREAM)
-            .body(reqwest::blocking::Body::sized(reader, size))
+        let mut request = reqwest::blocking::Client::new()
+            .put(url)
+            .header(reqwest::header::CONTENT_TYPE, OCTET_STREAM);
+        if size > 0 {
+            request = request.header(
+                reqwest::header::CONTENT_RANGE,
+                format!("bytes {start}-{}/{}", size - 1, size),
+            );
+        }
+        let response = request
+            .body(reqwest::blocking::Body::sized(reader, remaining))
             .send()
             .map_err(|_| GoogleDriveError::Request)?;
         if !response.status().is_success() {
-            return Err(GoogleDriveError::Request);
+            return Err(if response.status().as_u16() == 308 {
+                GoogleDriveError::UploadSession
+            } else {
+                GoogleDriveError::Request
+            });
         }
         let file = response
             .json::<FileResponse>()
@@ -346,6 +529,50 @@ impl<R: Read> Read for ProgressReader<R> {
         }
         Ok(read)
     }
+}
+
+#[derive(Debug)]
+pub enum UploadCheck {
+    Incomplete { offset: u64 },
+    Complete(DriveFile),
+    Expired,
+}
+
+fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
+    let value = value.strip_prefix("bytes ")?;
+    let (range, total) = value.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let start = start.parse::<u64>().ok()?;
+    let end = end.parse::<u64>().ok()?;
+    if end < start {
+        return None;
+    }
+    let total = if total == "*" {
+        None
+    } else {
+        Some(total.parse::<u64>().ok()?)
+    };
+    Some((start, end, total))
+}
+
+fn parse_upload_range(value: &str) -> Option<u64> {
+    let value = value.strip_prefix("bytes=")?;
+    let (start, end) = value.split_once('-')?;
+    if start.parse::<u64>().ok()? != 0 {
+        return None;
+    }
+    end.parse::<u64>().ok()
+}
+
+fn validate_upload_session_url(value: &str) -> Result<Url, GoogleDriveError> {
+    let url = Url::parse(value).map_err(|_| GoogleDriveError::UploadSession)?;
+    if url.scheme() != "https"
+        || url.host_str() != Some("www.googleapis.com")
+        || !url.path().starts_with("/upload/drive/")
+    {
+        return Err(GoogleDriveError::UploadSession);
+    }
+    Ok(url)
 }
 
 fn validate_drive_id(value: &str) -> Result<&str, GoogleDriveError> {
@@ -538,6 +765,79 @@ mod tests {
             Err(GoogleDriveError::InvalidId)
         ));
         assert!(output.is_empty());
+        assert!(matches!(
+            client.file_size("../secret"),
+            Err(GoogleDriveError::InvalidId)
+        ));
+    }
+
+    #[test]
+    fn parses_download_and_upload_range_headers() {
+        assert_eq!(
+            parse_content_range("bytes 10-19/100"),
+            Some((10, 19, Some(100)))
+        );
+        assert_eq!(parse_content_range("bytes 0-0/1"), Some((0, 0, Some(1))));
+        assert_eq!(parse_content_range("bytes 10-19/*"), Some((10, 19, None)));
+        assert_eq!(parse_content_range("bytes 19-10/100"), None);
+        assert_eq!(parse_upload_range("bytes=0-63"), Some(63));
+        assert_eq!(parse_upload_range("bytes=10-63"), None);
+        assert_eq!(parse_upload_range("bytes=0-"), None);
+    }
+
+    #[test]
+    fn upload_session_urls_must_be_google_https() {
+        assert!(validate_upload_session_url(
+            "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=abc"
+        )
+        .is_ok());
+        for url in [
+            "http://www.googleapis.com/upload/drive/v3/files?upload_id=abc",
+            "https://evil.example/upload/drive/v3/files?upload_id=abc",
+            "https://www.googleapis.com/other/path",
+            "not a url",
+        ] {
+            assert!(
+                matches!(
+                    validate_upload_session_url(url),
+                    Err(GoogleDriveError::UploadSession)
+                ),
+                "url should be rejected: {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn upload_session_entrypoints_validate_before_network_access() {
+        let client = GoogleDriveClient::new("client".to_owned(), None, "refresh".to_owned());
+        assert!(matches!(
+            client.create_upload_session(Some("../bad"), "ok.txt", 4),
+            Err(GoogleDriveError::InvalidId)
+        ));
+        assert!(matches!(
+            client.create_upload_session(None, "  ", 4),
+            Err(GoogleDriveError::InvalidName)
+        ));
+        assert!(matches!(
+            client.query_upload("https://evil.example/upload/drive/x", 4),
+            Err(GoogleDriveError::UploadSession)
+        ));
+        assert!(matches!(
+            client.upload_to_session(
+                "https://evil.example/upload/drive/x",
+                Path::new("missing.bin"),
+                "file.bin",
+                4,
+                0,
+                |_| {},
+                || Ok(()),
+            ),
+            Err(GoogleDriveError::UploadSession)
+        ));
+        assert!(matches!(
+            client.download_file_range("../bad", &mut Vec::new(), 2, Some(4), |_, _| {}, || Ok(())),
+            Err(GoogleDriveError::InvalidId)
+        ));
     }
 
     #[test]

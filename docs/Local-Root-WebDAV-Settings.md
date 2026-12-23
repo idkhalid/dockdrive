@@ -50,7 +50,7 @@
 
 ## Known Limitations
 
-- Files page still browses Google Drive only; local storage is exposed via WebDAV but not yet through the unified Files UI.
+- Files now includes a Local source browser; see `docs/Local-Files-Browser.md`.
 - WebDAV does not auto-start on app launch and stops when the desktop app exits.
 - Google mount aliases use generated `gdrive-<id>` names and are not user-customizable.
 - If Google OAuth env or the OS vault is unavailable, Google mounts are skipped and reported as warnings.

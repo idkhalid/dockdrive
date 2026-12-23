@@ -29,6 +29,10 @@ fn entry_from_drive(file: DriveFile) -> Entry {
         name: file.name,
         is_directory,
         size: if is_directory { None } else { file.size },
+        modified_at: file
+            .modified_time
+            .as_deref()
+            .and_then(parse_rfc3339_seconds),
     }
 }
 
@@ -39,6 +43,48 @@ async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(move || operation(client))
         .await
         .map_err(|_| ProviderError::OperationFailed)?
+}
+
+fn parse_rfc3339_seconds(value: &str) -> Option<u64> {
+    let bytes = value.as_bytes();
+    if bytes.len() < 19
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't' | b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let year = value.get(0..4)?.parse::<i64>().ok()?;
+    let month = value.get(5..7)?.parse::<u32>().ok()?;
+    let day = value.get(8..10)?.parse::<u32>().ok()?;
+    let hour = value.get(11..13)?.parse::<u64>().ok()?;
+    let minute = value.get(14..16)?.parse::<u64>().ok()?;
+    let second = value.get(17..19)?.parse::<u64>().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    let seconds = days
+        .checked_mul(86_400)?
+        .checked_add(i64::try_from(hour * 3600 + minute * 60 + second.min(59)).ok()?)?;
+    u64::try_from(seconds).ok()
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = year - i64::from(month <= 2);
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = (year - era * 400) as u64;
+    let month_prime = u64::from(if month > 2 { month - 3 } else { month + 9 });
+    let day_of_year = (153 * month_prime + 2) / 5 + u64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era as i64 - 719_468
 }
 
 fn escape_query(value: &str) -> String {
@@ -313,6 +359,7 @@ impl StorageProvider for GoogleDriveClient {
                     name: "/".to_owned(),
                     is_directory: true,
                     size: None,
+                    modified_at: None,
                 });
             }
             resolve_path(&client, &path)?
@@ -449,7 +496,7 @@ impl StorageProvider for GoogleDriveClient {
 
 #[cfg(test)]
 mod tests {
-    use super::{escape_query, GoogleDriveClient};
+    use super::{escape_query, parse_rfc3339_seconds, GoogleDriveClient};
     use crate::{ProviderError, RemotePath, StorageProvider};
 
     fn client() -> GoogleDriveClient {
@@ -468,6 +515,17 @@ mod tests {
     #[test]
     fn drive_query_names_are_escaped() {
         assert_eq!(escape_query("a'b\\c"), "a\\'b\\\\c");
+    }
+
+    #[test]
+    fn parses_drive_modified_timestamps() {
+        assert_eq!(parse_rfc3339_seconds("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_rfc3339_seconds("2024-01-02T03:04:05.123Z"),
+            Some(1_704_164_645)
+        );
+        assert_eq!(parse_rfc3339_seconds("2024-13-02T03:04:05Z"), None);
+        assert_eq!(parse_rfc3339_seconds("not-a-date"), None);
     }
 
     #[tokio::test]

@@ -120,17 +120,36 @@ function formatModified(value: string | null) {
   return date.toLocaleString(undefined, { month: "short", day: "numeric", year: "numeric", hour: "2-digit", minute: "2-digit" });
 }
 
+function formatEpoch(seconds: number | null) {
+  if (seconds === null) return "-";
+  const date = new Date(seconds * 1000);
+  if (Number.isNaN(date.getTime())) return "-";
+  return date.toLocaleString(undefined, { month: "short", day: "numeric", year: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+
 const PREVIEW_IMAGE_EXTENSIONS: Record<string, string> = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", bmp: "image/bmp", avif: "image/avif" };
 const PREVIEW_VIDEO_EXTENSIONS: Record<string, string> = { mp4: "video/mp4", m4v: "video/mp4", webm: "video/webm", ogv: "video/ogg", mov: "video/quicktime" };
 
 function previewMime(file: GoogleFile): string | null {
   if (file.mime_type === GOOGLE_FOLDER_MIME || file.mime_type.startsWith("application/vnd.google-apps.")) return null;
   if (file.mime_type.startsWith("image/") || file.mime_type.startsWith("video/")) return file.mime_type;
-  const extension = file.name.split(".").pop()?.toLowerCase() ?? "";
+  return previewMimeByName(file.name);
+}
+
+function previewMimeByName(name: string): string | null {
+  const extension = name.split(".").pop()?.toLowerCase() ?? "";
   return PREVIEW_IMAGE_EXTENSIONS[extension] ?? PREVIEW_VIDEO_EXTENSIONS[extension] ?? null;
 }
 
-function GoogleFiles({ onOpenAccounts }: { onOpenAccounts: () => void }) {
+type FileSource = "google" | "local";
+
+function SourceTabs({ source, onChange }: { source: FileSource; onChange: (source: FileSource) => void }) {
+  return <div className="mb-4 inline-flex rounded-md border border-line bg-slate-50 p-0.5 text-xs">
+    {([["google", "Google Drive"], ["local", "Local"]] as const).map(([value, label]) => <button type="button" key={value} className={`rounded px-3 py-1.5 ${source === value ? "bg-white font-medium shadow-sm" : "text-slate-600 hover:text-ink"}`} onClick={() => onChange(value)}>{label}</button>)}
+  </div>;
+}
+
+function GoogleFiles({ onOpenAccounts, source, onSourceChange }: { onOpenAccounts: () => void; source: FileSource; onSourceChange: (source: FileSource) => void }) {
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [accountId, setAccountId] = useState("");
   const [folderPath, setFolderPath] = useState<{ id: string; name: string }[]>([]);
@@ -360,6 +379,7 @@ function GoogleFiles({ onOpenAccounts }: { onOpenAccounts: () => void }) {
   const transferPercent = transfer && transfer.total && transfer.total > 0 ? Math.min(100, Math.floor((transfer.transferred / transfer.total) * 100)) : null;
 
   return <PageFrame title="Files" toolbar={<><label className="relative"><Search className="absolute left-3 top-2.5 h-4 w-4 text-slate-500" /><input value={search} onChange={event => setSearch(event.target.value)} aria-label="Search files" className="h-9 w-52 rounded-md border border-line bg-slate-50 pl-9 text-xs outline-none focus:border-blue-500" placeholder="Search files..." /></label><button className="icon-button" onClick={reload} title="Refresh" aria-label="Refresh files"><RefreshCw size={17} /></button><button className="icon-button" title="List view" aria-label="List view"><List size={17} /></button><button className="icon-button" title="Grid view" aria-label="Grid view"><Grid2X2 size={17} /></button><button className="icon-button w-auto gap-2 px-3 disabled:cursor-not-allowed disabled:opacity-50" disabled={busy} onClick={() => { setNewFolderOpen(true); setNewFolderName(""); }}><Folder size={17} />New folder</button><button className="primary-button disabled:cursor-not-allowed disabled:bg-slate-400" disabled={busy} onClick={() => void uploadFile()}><Upload size={17} />{uploading ? (transfer?.direction === "upload" && transferPercent !== null ? `Uploading ${transferPercent}%` : "Uploading...") : "Upload"}</button></>}>
+    <SourceTabs source={source} onChange={onSourceChange} />
     <div className="mb-7 flex flex-wrap items-center gap-2 text-sm">
       <button className="hover:text-blue-600" onClick={() => setFolderPath([])}>All files</button>
       <span>/</span>
@@ -517,7 +537,7 @@ function DesktopTransfers() {
         <td className="p-3 text-xs"><span className={`rounded px-1.5 py-0.5 text-xs ${record.status === "completed" ? "bg-emerald-100 text-emerald-700" : record.status === "error" ? "bg-red-100 text-red-700" : record.status === "interrupted" || record.status === "paused" ? "bg-amber-100 text-amber-700" : record.status === "cancelled" ? "bg-slate-100 text-slate-600" : "bg-blue-100 text-blue-700"}`}>{record.status === "completed" ? "Completed" : record.status === "error" ? "Error" : record.status === "interrupted" ? "Interrupted" : record.status === "paused" ? "Paused" : record.status === "cancelled" ? "Cancelled" : "Running"}</span>{record.status === "running" ? <><button className="ml-2 rounded border border-line px-2 py-0.5 text-xs hover:bg-slate-50 disabled:opacity-50" disabled={controlId === `pause_transfer:${record.id}`} onClick={() => void control("pause_transfer", record.id)}>Pause</button><button className="ml-1 rounded border border-line px-2 py-0.5 text-xs text-red-600 hover:bg-red-50 disabled:opacity-50" disabled={controlId === `cancel_transfer:${record.id}`} onClick={() => void control("cancel_transfer", record.id)}>Cancel</button></> : null}{record.status === "paused" ? <><button className="ml-2 rounded border border-line px-2 py-0.5 text-xs hover:bg-slate-50 disabled:opacity-50" disabled={controlId === `resume_transfer:${record.id}`} onClick={() => void control("resume_transfer", record.id)}>Resume</button><button className="ml-1 rounded border border-line px-2 py-0.5 text-xs text-red-600 hover:bg-red-50 disabled:opacity-50" disabled={controlId === `cancel_transfer:${record.id}`} onClick={() => void control("cancel_transfer", record.id)}>Cancel</button></> : null}{record.status === "error" || record.status === "interrupted" || record.status === "cancelled" ? <button className="ml-2 rounded border border-line px-2 py-0.5 text-xs hover:bg-slate-50 disabled:opacity-50" disabled={retryingId === record.id} onClick={() => void retry(record.id)}>{retryingId === record.id ? "Retrying..." : "Retry"}</button> : null}</td>
       </tr>;
     })}</tbody></table></div>}
-    <div className="mt-4 flex flex-wrap justify-between gap-2 border-t border-line pt-4 text-xs text-slate-600"><span className="flex gap-2"><HardDrive size={16} />Queue: {records.length} items • {running} active</span><span>Pause/resume works in-session; retry restarts the transfer</span></div>
+    <div className="mt-4 flex flex-wrap justify-between gap-2 border-t border-line pt-4 text-xs text-slate-600"><span className="flex gap-2"><HardDrive size={16} />Queue: {records.length} items • {running} active</span><span>Pause/resume works in-session; retry resumes from checkpoint when available</span></div>
   </PageFrame>;
 }
 
@@ -583,7 +603,301 @@ function DesktopOverview({ onOpenAccounts }: { onOpenAccounts: () => void }) {
 }
 
 type LocalRootStatus = { configured: boolean; path: string | null };
+type LocalEntry = { path: string; name: string; is_directory: boolean; size: number | null; modified_at: number | null };
 type WebDavStatus = { running: boolean; url: string | null; token: string | null; port: number; mounts: string[]; warnings: string[] };
+
+function DesktopFiles({ onOpenAccounts, onOpenSettings }: { onOpenAccounts: () => void; onOpenSettings: () => void }) {
+  const [source, setSource] = useState<FileSource>("google");
+  return source === "google"
+    ? <GoogleFiles onOpenAccounts={onOpenAccounts} source={source} onSourceChange={setSource} />
+    : <LocalFiles onOpenSettings={onOpenSettings} source={source} onSourceChange={setSource} />;
+}
+
+function LocalFiles({ onOpenSettings, source, onSourceChange }: { onOpenSettings: () => void; source: FileSource; onSourceChange: (source: FileSource) => void }) {
+  const [localRoot, setLocalRoot] = useState<LocalRootStatus | null>(null);
+  const [rootLoaded, setRootLoaded] = useState(false);
+  const [folderPath, setFolderPath] = useState<{ path: string; name: string }[]>([]);
+  const [entries, setEntries] = useState<LocalEntry[]>([]);
+  const [selectedPath, setSelectedPath] = useState("");
+  const [search, setSearch] = useState("");
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+  const [newFolderOpen, setNewFolderOpen] = useState(false);
+  const [newFolderName, setNewFolderName] = useState("");
+  const [creatingFolder, setCreatingFolder] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [downloading, setDownloading] = useState("");
+  const [previewLoading, setPreviewLoading] = useState("");
+  const [preview, setPreview] = useState<{ url: string; mime: string; name: string } | null>(null);
+  const [renameTarget, setRenameTarget] = useState<LocalEntry | null>(null);
+  const [renameName, setRenameName] = useState("");
+  const [renaming, setRenaming] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<LocalEntry | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number; entry: LocalEntry } | null>(null);
+
+  const currentPath = folderPath.length > 0 ? folderPath[folderPath.length - 1].path : "";
+
+  const load = useCallback(async (path: string) => {
+    setLoading(true);
+    setError("");
+    try {
+      const list = await invoke<LocalEntry[]>("list_local_folder", { path: path || null });
+      setEntries(list);
+      setSelectedPath("");
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setLoading(false);
+      setLoaded(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    invoke<LocalRootStatus>("get_local_root_status").then(root => {
+      if (cancelled) return;
+      setLocalRoot(root);
+      setRootLoaded(true);
+      if (!root.configured) setLoaded(true);
+    }).catch(reason => {
+      if (cancelled) return;
+      setError(String(reason));
+      setRootLoaded(true);
+      setLoaded(true);
+    });
+    return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => {
+    if (!rootLoaded || !localRoot?.configured) return;
+    void load(currentPath);
+  }, [rootLoaded, localRoot?.configured, currentPath, load]);
+
+  useEffect(() => {
+    const close = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      if (contextMenu) setContextMenu(null);
+      if (preview) setPreview(null);
+      if (deleteTarget && !deleting) setDeleteTarget(null);
+      if (renameTarget && !renaming) {
+        setRenameTarget(null);
+        setRenameName("");
+      }
+      if (newFolderOpen && !creatingFolder) {
+        setNewFolderOpen(false);
+        setNewFolderName("");
+      }
+    };
+    window.addEventListener("keydown", close);
+    return () => window.removeEventListener("keydown", close);
+  }, [contextMenu, preview, deleteTarget, deleting, renameTarget, renaming, newFolderOpen, creatingFolder]);
+
+  useEffect(() => () => { if (preview) URL.revokeObjectURL(preview.url); }, [preview]);
+
+  const openFolder = (entry: LocalEntry) => {
+    setFolderPath(prev => [...prev, { path: entry.path, name: entry.name }]);
+    setSearch("");
+    setSelectedPath("");
+    setNotice("");
+    setError("");
+    setNewFolderOpen(false);
+    setRenameTarget(null);
+    setContextMenu(null);
+  };
+
+  const createFolder = async () => {
+    if (!newFolderName.trim()) return;
+    setCreatingFolder(true);
+    setError("");
+    setNotice("");
+    try {
+      await invoke("create_local_folder", { parentPath: currentPath, name: newFolderName.trim() });
+      setNewFolderOpen(false);
+      setNewFolderName("");
+      setNotice("Folder created.");
+      await load(currentPath);
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setCreatingFolder(false);
+    }
+  };
+
+  const uploadFile = async () => {
+    setUploading(true);
+    setError("");
+    setNotice("");
+    try {
+      const uploaded = await invoke<LocalEntry | null>("upload_local_file", { parentPath: currentPath });
+      if (uploaded) {
+        setNotice(`Uploaded: ${uploaded.name}`);
+        await load(currentPath);
+      }
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const downloadEntry = async (entry: LocalEntry) => {
+    setDownloading(entry.path);
+    setError("");
+    setNotice("");
+    try {
+      const result = await invoke<{ file_name: string; size: number }>("download_local_file", { path: entry.path, name: entry.name });
+      setNotice(`Downloaded: ${result.file_name} (${formatBytes(result.size)})`);
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setDownloading("");
+    }
+  };
+
+  const openPreview = async (entry: LocalEntry) => {
+    const mime = previewMimeByName(entry.name);
+    if (!mime || entry.is_directory) return;
+    setPreviewLoading(entry.path);
+    setError("");
+    setNotice("");
+    try {
+      const buffer = await invoke<ArrayBuffer>("preview_local_file", { path: entry.path, size: entry.size });
+      const url = URL.createObjectURL(new Blob([buffer], { type: mime }));
+      setPreview({ url, mime, name: entry.name });
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setPreviewLoading("");
+    }
+  };
+
+  const renameEntry = async (entry: LocalEntry) => {
+    if (!renameName.trim()) return;
+    setRenaming(true);
+    setError("");
+    setNotice("");
+    try {
+      await invoke("rename_local_file", { path: entry.path, name: renameName.trim() });
+      setRenameTarget(null);
+      setRenameName("");
+      setNotice("Renamed.");
+      await load(currentPath);
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setRenaming(false);
+    }
+  };
+
+  const deleteEntry = async (entry: LocalEntry) => {
+    setDeleting(true);
+    setError("");
+    setNotice("");
+    try {
+      await invoke("delete_local_file", { path: entry.path });
+      setDeleteTarget(null);
+      setSelectedPath("");
+      setNotice(`Deleted permanently: ${entry.name}`);
+      await load(currentPath);
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const visibleEntries = entries.filter(entry => entry.name.toLowerCase().includes(search.toLowerCase()));
+  const selected = entries.find(entry => entry.path === selectedPath) ?? null;
+  const busy = uploading || downloading !== "" || previewLoading !== "";
+  const rootMissing = rootLoaded && localRoot !== null && !localRoot.configured;
+
+  return <PageFrame title="Files" toolbar={<><label className="relative"><Search className="absolute left-3 top-2.5 h-4 w-4 text-slate-500" /><input value={search} onChange={event => setSearch(event.target.value)} aria-label="Search files" className="h-9 w-52 rounded-md border border-line bg-slate-50 pl-9 text-xs outline-none focus:border-blue-500" placeholder="Search files..." /></label><button className="icon-button" onClick={() => void load(currentPath)} title="Refresh" aria-label="Refresh files"><RefreshCw size={17} /></button><button className="icon-button w-auto gap-2 px-3 disabled:cursor-not-allowed disabled:opacity-50" disabled={busy || !localRoot?.configured} onClick={() => { setNewFolderOpen(true); setNewFolderName(""); }}><Folder size={17} />New folder</button><button className="primary-button disabled:cursor-not-allowed disabled:bg-slate-400" disabled={busy || !localRoot?.configured} onClick={() => void uploadFile()}><Upload size={17} />{uploading ? "Uploading..." : "Upload"}</button></>}>
+    <SourceTabs source={source} onChange={onSourceChange} />
+    <div className="mb-7 flex flex-wrap items-center gap-2 text-sm">
+      <button className="hover:text-blue-600" onClick={() => { setFolderPath([]); setSelectedPath(""); setSearch(""); }}>All files</button>
+      <span>/</span>
+      <b title={localRoot?.path ?? ""}>Local Storage</b>
+      {folderPath.map((folder, index) => <span key={folder.path} className="flex items-center gap-2"><span>/</span>{index === folderPath.length - 1 ? <b>{folder.name}</b> : <button className="hover:text-blue-600" onClick={() => { setFolderPath(prev => prev.slice(0, index + 1)); setSelectedPath(""); }}>{folder.name}</button>}</span>)}
+      {folderPath.length > 0 && <button className="icon-button" aria-label="Back to parent folder" title="Back" onClick={() => { setFolderPath(prev => prev.slice(0, -1)); setSelectedPath(""); setSearch(""); }}><ArrowLeft size={17} /></button>}
+    </div>
+    {newFolderOpen && <form className="mb-4 flex flex-wrap items-center gap-2" onSubmit={event => { event.preventDefault(); void createFolder(); }}><input autoFocus value={newFolderName} onChange={event => setNewFolderName(event.target.value)} maxLength={255} aria-label="Folder name" className="h-9 w-64 rounded-md border border-line px-3 text-sm outline-none focus:border-blue-500" placeholder="Folder name" /><button type="submit" className="primary-button disabled:bg-slate-400" disabled={creatingFolder || !newFolderName.trim()}>{creatingFolder ? "Creating..." : "Create"}</button><button type="button" className="rounded-md border border-line px-3 py-2 text-sm hover:bg-slate-50" onClick={() => { setNewFolderOpen(false); setNewFolderName(""); }}>Cancel</button></form>}
+    {error && <p className="mb-4 rounded-md bg-red-50 p-3 text-sm text-red-700">{error}</p>}
+    {notice && <p className="mb-4 rounded-md bg-emerald-50 p-3 text-sm text-emerald-700">{notice}</p>}
+    {rootMissing ? <div className="card flex flex-col items-center gap-3 p-10 text-center"><FolderOpen className="h-10 w-10 text-slate-500" /><div><h2 className="font-semibold">No local storage root configured</h2><p className="mt-1 text-sm text-slate-600">Connect a local folder in Settings to browse and manage local files.</p></div><button className="primary-button" onClick={onOpenSettings}>Open Settings</button></div> : <div className="grid min-h-[430px] grid-cols-1 lg:grid-cols-[1fr_200px]">
+      <div className="overflow-auto">
+        <table className="w-full min-w-[620px] text-sm">
+          <thead><tr className="table-head"><th className="p-3">Name</th><th className="p-3">Location</th><th className="p-3">Size</th><th className="p-3">Modified</th></tr></thead>
+          <tbody>
+            {visibleEntries.map(entry => {
+              const RowIcon = entry.is_directory ? Folder : File;
+              return <tr className={`table-row cursor-pointer ${selectedPath === entry.path ? "bg-blue-100" : ""}`} key={entry.path} onContextMenu={event => { event.preventDefault(); setSelectedPath(entry.path); setContextMenu({ x: Math.min(event.clientX, window.innerWidth - 190), y: Math.min(event.clientY, window.innerHeight - 140), entry }); }} onClick={() => { if (entry.is_directory) openFolder(entry); else setSelectedPath(entry.path); }}>
+                <td className="p-3"><span className="flex items-center gap-3"><RowIcon className={`h-4 w-4 ${entry.is_directory ? "text-amber-400" : "text-blue-500"}`} />{entry.name}</span></td>
+                <td className="p-3 text-xs">Local</td>
+                <td className="p-3 text-xs">{entry.is_directory ? "-" : formatBytes(entry.size)}</td>
+                <td className="p-3 text-xs">{formatEpoch(entry.modified_at)}</td>
+              </tr>;
+            })}
+            {loading && entries.length === 0 && Array.from({ length: 4 }).map((_, index) => <tr key={`skeleton-${index}`} className="table-row"><td className="p-3" colSpan={4}><div className="h-4 animate-pulse rounded bg-slate-100" /></td></tr>)}
+            {loading && entries.length > 0 && <tr><td className="p-3 text-xs text-slate-600" colSpan={4}>Loading files...</td></tr>}
+            {loaded && !loading && visibleEntries.length === 0 && <tr><td className="p-3 text-xs text-slate-600" colSpan={4}>No files found.</td></tr>}
+          </tbody>
+        </table>
+      </div>
+      <aside className="border-l border-line p-3">
+        {selected ? <>
+          <div className="flex h-28 flex-col items-center justify-center rounded-lg border border-line bg-slate-50">{selected.is_directory ? <Folder className="h-12 w-12 fill-blue-400 text-blue-500" /> : <File className="h-12 w-12 text-blue-500" />}<b className="mt-2 break-all text-center text-sm">{selected.name}</b><span className="text-xs text-slate-600">{selected.is_directory ? "Folder" : "File"}</span></div>
+          <dl className="mt-4 space-y-3 text-xs"><div><dt className="font-semibold">Location</dt><dd>Local</dd></div><div><dt className="font-semibold">Modified</dt><dd>{formatEpoch(selected.modified_at)}</dd></div><div><dt className="font-semibold">Size</dt><dd>{selected.is_directory ? "-" : formatBytes(selected.size)}</dd></div></dl>
+          {!selected.is_directory && previewMimeByName(selected.name) && <button type="button" className="mt-4 flex w-full items-center justify-center gap-2 rounded-md border border-line px-3 py-2 text-sm hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50" disabled={busy} onClick={() => void openPreview(selected)}><Eye size={16} />{previewLoading === selected.path ? "Loading preview..." : "Preview"}</button>}
+          {!selected.is_directory && <button type="button" className="primary-button mt-4 w-full disabled:cursor-not-allowed disabled:bg-slate-400" disabled={busy} onClick={() => void downloadEntry(selected)}><Download size={16} />{downloading === selected.path ? "Downloading..." : "Download"}</button>}
+          <div className="mt-3 flex gap-2"><button type="button" className="flex flex-1 items-center justify-center gap-1.5 rounded-md border border-line px-2 py-1.5 text-xs hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50" disabled={busy} onClick={() => { setRenameTarget(selected); setRenameName(selected.name); }}><Pencil size={14} />Rename</button><button type="button" className="flex flex-1 items-center justify-center gap-1.5 rounded-md border border-line px-2 py-1.5 text-xs text-red-600 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50" disabled={busy} onClick={() => setDeleteTarget(selected)}><Trash2 size={14} />Delete</button></div>
+        </> : <p className="p-3 text-xs text-slate-600">Select a file or folder to view details.</p>}
+      </aside>
+    </div>}
+    {contextMenu && <>
+      <div className="fixed inset-0 z-40" onClick={() => setContextMenu(null)} onContextMenu={event => { event.preventDefault(); setContextMenu(null); }} />
+      <div className="fixed z-50 w-44 rounded-md border border-line bg-white py-1 text-sm shadow-lg" style={{ left: contextMenu.x, top: contextMenu.y }} onContextMenu={event => event.preventDefault()}>
+        {!contextMenu.entry.is_directory && previewMimeByName(contextMenu.entry.name) && <button type="button" className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50" disabled={busy} onClick={() => { const entry = contextMenu.entry; setContextMenu(null); void openPreview(entry); }}><Eye size={15} />Preview</button>}
+        {!contextMenu.entry.is_directory && <button type="button" className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50" disabled={busy} onClick={() => { const entry = contextMenu.entry; setContextMenu(null); void downloadEntry(entry); }}><Download size={15} />Download</button>}
+        <button type="button" className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50" disabled={busy} onClick={() => { const entry = contextMenu.entry; setContextMenu(null); setRenameTarget(entry); setRenameName(entry.name); }}><Pencil size={15} />Rename</button>
+        <button type="button" className="flex w-full items-center gap-2 px-3 py-2 text-left text-red-600 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50" disabled={busy} onClick={() => { const entry = contextMenu.entry; setContextMenu(null); setDeleteTarget(entry); }}><Trash2 size={15} />Delete</button>
+      </div>
+    </>}
+    {renameTarget && <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4" role="dialog" aria-modal="true" aria-labelledby="local-rename-title">
+      <form className="w-full max-w-md rounded-lg bg-white p-5 shadow-xl" onSubmit={event => { event.preventDefault(); void renameEntry(renameTarget); }}>
+        <h2 id="local-rename-title" className="font-semibold">Rename {renameTarget.is_directory ? "folder" : "file"}</h2>
+        <input autoFocus value={renameName} onChange={event => setRenameName(event.target.value)} maxLength={255} aria-label="New name" className="mt-4 h-9 w-full rounded-md border border-line px-3 text-sm outline-none focus:border-blue-500" placeholder="New name" />
+        <div className="mt-5 flex justify-end gap-2">
+          <button type="button" className="rounded-md border border-line px-3 py-2 text-sm hover:bg-slate-50 disabled:opacity-50" disabled={renaming} onClick={() => { setRenameTarget(null); setRenameName(""); }}>Cancel</button>
+          <button type="submit" className="primary-button disabled:bg-slate-400" disabled={renaming || !renameName.trim()}>{renaming ? "Saving..." : "Rename"}</button>
+        </div>
+      </form>
+    </div>}
+    {preview && <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/70 p-4" role="dialog" aria-modal="true" aria-label={`Preview ${preview.name}`} onClick={() => setPreview(null)}>
+      <div className="flex max-h-[90vh] w-full max-w-4xl flex-col rounded-lg bg-white shadow-xl" onClick={event => event.stopPropagation()}>
+        <div className="flex items-center justify-between gap-3 border-b border-line p-3">
+          <b className="truncate text-sm">{preview.name}</b>
+          <button type="button" className="icon-button" aria-label="Close preview" onClick={() => setPreview(null)}><X size={17} /></button>
+        </div>
+        <div className="flex flex-1 items-center justify-center overflow-auto bg-slate-950 p-3">
+          {preview.mime.startsWith("image/") ? <img src={preview.url} alt={preview.name} className="max-h-[75vh] max-w-full object-contain" /> : <video src={preview.url} controls className="max-h-[75vh] max-w-full" />}
+        </div>
+      </div>
+    </div>}
+    {deleteTarget && <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4" role="dialog" aria-modal="true" aria-labelledby="local-delete-title">
+      <div className="w-full max-w-md rounded-lg bg-white p-5 shadow-xl">
+        <div className="flex items-center gap-3"><Trash2 className="h-5 w-5 text-red-600" /><h2 id="local-delete-title" className="font-semibold">Delete permanently?</h2></div>
+        <p className="mt-3 text-sm text-slate-700">{deleteTarget.is_directory ? "Delete folder" : "Delete file"} <b className="break-all">{deleteTarget.name}</b> from local disk? {deleteTarget.is_directory ? "The folder and all of its contents will be removed. " : ""}This cannot be undone.</p>
+        <div className="mt-5 flex justify-end gap-2">
+          <button type="button" className="rounded-md border border-line px-3 py-2 text-sm hover:bg-slate-50 disabled:opacity-50" disabled={deleting} onClick={() => setDeleteTarget(null)}>Cancel</button>
+          <button type="button" className="inline-flex items-center gap-2 rounded-md bg-red-600 px-3 py-2 text-sm font-medium text-white hover:bg-red-700 disabled:bg-red-300" disabled={deleting} onClick={() => void deleteEntry(deleteTarget)}><Trash2 size={16} />{deleting ? "Deleting..." : "Delete permanently"}</button>
+        </div>
+      </div>
+    </div>}
+  </PageFrame>;
+}
 
 function SettingsPage() {
   const [localRoot, setLocalRoot] = useState<LocalRootStatus>({ configured: false, path: null });
@@ -799,4 +1113,4 @@ function SettingsPage() {
 
 function PageFrame({ title, subtitle, toolbar, children }: { title: string; subtitle?: string; toolbar?: React.ReactNode; children: React.ReactNode }) { return <main className="flex min-w-0 flex-1 flex-col"><header className="flex min-h-20 items-center justify-between gap-3 border-b border-line px-5"><div><h1 className="text-2xl font-bold tracking-tight">{title}</h1>{subtitle && <p className="mt-1 text-sm text-slate-700">{subtitle}</p>}</div>{toolbar && <div className="flex flex-wrap items-center justify-end gap-2">{toolbar}</div>}</header><div className="min-w-0 p-5">{children}</div></main>; }
 
-export function App() { const [page, setPage] = useState<Page>("Overview"); return <div className="flex min-h-screen bg-white"><Sidebar page={page} setPage={setPage} />{page === "Overview" && (isTauri ? <DesktopOverview onOpenAccounts={() => setPage("Accounts")} /> : <Overview />)}{page === "Files" && (isTauri ? <GoogleFiles onOpenAccounts={() => setPage("Accounts")} /> : <Files />)}{page === "Transfers" && (isTauri ? <DesktopTransfers /> : <Transfers />)}{page === "Sync" && <Sync />}{page === "Accounts" && <Accounts />}{page === "Settings" && <SettingsPage />}</div>; }
+export function App() { const [page, setPage] = useState<Page>("Overview"); return <div className="flex min-h-screen bg-white"><Sidebar page={page} setPage={setPage} />{page === "Overview" && (isTauri ? <DesktopOverview onOpenAccounts={() => setPage("Accounts")} /> : <Overview />)}{page === "Files" && (isTauri ? <DesktopFiles onOpenAccounts={() => setPage("Accounts")} onOpenSettings={() => setPage("Settings")} /> : <Files />)}{page === "Transfers" && (isTauri ? <DesktopTransfers /> : <Transfers />)}{page === "Sync" && <Sync />}{page === "Accounts" && <Accounts />}{page === "Settings" && <SettingsPage />}</div>; }

@@ -56,4 +56,4 @@
 - LOCK/UNLOCK and PROPPATCH are not advertised as supported.
 - Provider `rename`/`write` limitations still apply (Google rename only within the same parent; Google write creates a new file rather than overwriting).
 - Timeout applies to the request handler future; a long-running streaming response body is not independently timed out.
-- Sync, encryption, Telegram, and cross-restart transfer resume remain unimplemented.
+- Sync, encryption, and Telegram remain unimplemented.

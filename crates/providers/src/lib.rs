@@ -87,6 +87,7 @@ pub struct Entry {
     pub name: String,
     pub is_directory: bool,
     pub size: Option<u64>,
+    pub modified_at: Option<u64>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]

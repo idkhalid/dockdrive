@@ -37,4 +37,4 @@
 
 ## Scope
 
-Google Docs/Sheets/Slides export and range-based streaming preview are not implemented. Preview currently loads files up to 50 MB into bounded memory and uses a Blob URL. Cross-restart resume from a byte checkpoint (HTTP Range/resumable session reuse), checksum verification beyond size checks, and persistent upload resumable-session URIs are not implemented.
+Google Docs/Sheets/Slides export and range-based streaming preview are not implemented. Preview currently loads files up to 50 MB into bounded memory and uses a Blob URL. Cross-restart resume is implemented for downloads (HTTP Range from app-data partial checkpoints) and uploads (Google resumable session URI stored in the OS credential vault, status queried before sending remaining bytes). Checksum verification beyond size checks remains unimplemented.

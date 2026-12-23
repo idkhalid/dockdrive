@@ -25,7 +25,7 @@ use std::{
     io::SeekFrom,
     net::{Ipv4Addr, SocketAddr},
     sync::{Arc, RwLock},
-    time::{Duration, SystemTime},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
@@ -295,6 +295,7 @@ fn fnv1a(value: &str) -> u64 {
 struct VfsMeta {
     len: u64,
     is_dir: bool,
+    modified_at: Option<u64>,
     etag: Option<String>,
 }
 
@@ -303,6 +304,7 @@ impl VfsMeta {
         Self {
             len: 0,
             is_dir: true,
+            modified_at: None,
             etag: None,
         }
     }
@@ -320,6 +322,7 @@ impl VfsMeta {
                 entry.size.unwrap_or(0)
             },
             is_dir: entry.is_directory,
+            modified_at: entry.modified_at,
             etag,
         }
     }
@@ -331,7 +334,10 @@ impl DavMetaData for VfsMeta {
     }
 
     fn modified(&self) -> FsResult<SystemTime> {
-        Ok(SystemTime::UNIX_EPOCH)
+        Ok(self
+            .modified_at
+            .map(|seconds| UNIX_EPOCH + Duration::from_secs(seconds))
+            .unwrap_or(SystemTime::UNIX_EPOCH))
     }
 
     fn is_dir(&self) -> bool {
@@ -418,6 +424,7 @@ impl DavFileSystem for VfsDavFs {
                     Err(ProviderError::NotFound) => VfsMeta {
                         len: 0,
                         is_dir: false,
+                        modified_at: None,
                         etag: None,
                     },
                     Err(error) => return Err(map_provider_error(error)),

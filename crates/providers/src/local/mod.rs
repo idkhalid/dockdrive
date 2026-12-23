@@ -90,8 +90,17 @@ impl LocalProvider {
             name,
             is_directory,
             size: (!is_directory).then_some(metadata.len()),
+            modified_at: modified_seconds(&metadata),
         })
     }
+}
+
+fn modified_seconds(metadata: &std::fs::Metadata) -> Option<u64> {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs())
 }
 
 fn map_io(error: std::io::Error) -> ProviderError {
@@ -138,6 +147,7 @@ impl StorageProvider for LocalProvider {
                 name,
                 is_directory: entry_metadata.is_dir(),
                 size: (!entry_metadata.is_dir()).then_some(entry_metadata.len()),
+                modified_at: modified_seconds(&entry_metadata),
             });
         }
         entries.sort_by_key(|entry| entry.name.to_lowercase());
@@ -318,10 +328,12 @@ mod tests {
             .unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name, "hello.txt");
+        assert!(listed[0].modified_at.is_some());
 
         let stat = provider.stat(&file_path).await.unwrap();
         assert_eq!(stat.size, Some(11));
         assert!(!stat.is_directory);
+        assert!(stat.modified_at.is_some());
 
         assert_eq!(
             read_all(provider.read(&file_path).await.unwrap()).await,

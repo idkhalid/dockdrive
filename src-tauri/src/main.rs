@@ -1,17 +1,22 @@
 use dockdrive_core::{
     db::{Account, Database, TransferRow},
-    transfer::{save_download, TransferError},
+    transfer::{
+        finalize_partial_download, partial_path, resume_offset, save_download_async, SavedDownload,
+        TransferError,
+    },
     vault::{KeyringVault, SecretId, Vault, VaultError},
     vfs::{StorageRoot, VfsResolver},
     webdav::{bind_loopback, RunningServer},
 };
 use dockdrive_providers::{
     gdrive::{
-        api::{DriveFile, FilePage, GoogleDriveClient, GoogleDriveError, StorageQuota},
+        api::{
+            DriveFile, FilePage, GoogleDriveClient, GoogleDriveError, StorageQuota, UploadCheck,
+        },
         oauth::{revoke_refresh_token, GoogleOAuthFlow},
     },
     local::LocalProvider,
-    RemotePath,
+    Entry, ProviderError, RemotePath, StorageProvider,
 };
 use std::{
     collections::HashMap,
@@ -22,6 +27,7 @@ use std::{
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
+use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
 const MAX_PREVIEW_BYTES: u64 = 50 * 1024 * 1024;
@@ -156,6 +162,7 @@ struct TransferStart<'a> {
     id: &'a str,
     name: &'a str,
     direction: &'static str,
+    transferred: u64,
     total: Option<u64>,
     account_id: &'a str,
     parent_id: Option<String>,
@@ -177,6 +184,15 @@ struct WebDavStatus {
     port: u16,
     mounts: Vec<String>,
     warnings: Vec<String>,
+}
+
+#[derive(serde::Serialize)]
+struct LocalEntryResponse {
+    path: String,
+    name: String,
+    is_directory: bool,
+    size: Option<u64>,
+    modified_at: Option<u64>,
 }
 
 fn display_local_path(path: &std::path::Path) -> String {
@@ -364,6 +380,69 @@ async fn stop_running_webdav(state: &AppState) {
     }
 }
 
+fn configured_local_provider(state: &AppState) -> Result<LocalProvider, String> {
+    let path = state
+        .database
+        .lock()
+        .map_err(|_| "Account database is unavailable".to_owned())?
+        .get_setting(SETTING_LOCAL_ROOT)
+        .map_err(|_| "Account database is unavailable".to_owned())?
+        .ok_or_else(|| {
+            "No local storage root configured. Open Settings to connect a folder.".to_owned()
+        })?;
+    LocalProvider::new(std::path::PathBuf::from(path))
+        .map_err(|_| "Local folder could not be accessed".to_owned())
+}
+
+fn local_remote_path(path: &str) -> Result<RemotePath, String> {
+    let path = path.trim_matches('/');
+    if path.is_empty() {
+        Ok(RemotePath::root())
+    } else {
+        RemotePath::parse(path).map_err(|_| "Local path is invalid".to_owned())
+    }
+}
+
+fn local_child_path(parent: &str, name: &str) -> Result<RemotePath, String> {
+    let name = name.trim();
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\'])
+        || name.chars().any(char::is_control)
+    {
+        return Err("Name is invalid".to_owned());
+    }
+    let parent = parent.trim_matches('/');
+    let relative = if parent.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{parent}/{name}")
+    };
+    RemotePath::parse(relative).map_err(|_| "Local path is invalid".to_owned())
+}
+
+fn map_local_provider_error(error: ProviderError) -> String {
+    match error {
+        ProviderError::InvalidPath => "Local path is invalid".to_owned(),
+        ProviderError::InvalidRange => "Local byte range is invalid".to_owned(),
+        ProviderError::NotFound => "Local item was not found".to_owned(),
+        ProviderError::AlreadyExists => "An item with that name already exists".to_owned(),
+        ProviderError::Unsupported => "Operation is not supported by local storage".to_owned(),
+        ProviderError::OperationFailed => "Local file operation failed".to_owned(),
+    }
+}
+
+fn local_entry_response(entry: Entry) -> LocalEntryResponse {
+    LocalEntryResponse {
+        path: entry.remote_id,
+        name: entry.name,
+        is_directory: entry.is_directory,
+        size: entry.size,
+        modified_at: entry.modified_at,
+    }
+}
+
 fn transfer_start(
     transfers: &Arc<Mutex<Vec<TransferProgressEvent>>>,
     database: &Arc<Mutex<Database>>,
@@ -376,7 +455,7 @@ fn transfer_start(
         direction: init.direction,
         provider: "Google Drive",
         status: "running",
-        transferred: 0,
+        transferred: init.transferred,
         total: init.total,
         speed_bps: None,
         error: None,
@@ -389,7 +468,7 @@ fn transfer_start(
         provider: "Google Drive".to_owned(),
         name: init.name.to_owned(),
         status: "running".to_owned(),
-        transferred: 0,
+        transferred: init.transferred,
         total: init.total,
         speed_bps: None,
         error: None,
@@ -705,10 +784,27 @@ async fn upload_google_file(
         .and_then(|name| name.to_str())
         .ok_or_else(|| "Selected file name is invalid".to_owned())?
         .to_owned();
-    let file = run_upload(app, &state, account_id, parent_id, path, file_name, None).await?;
+    let file = run_upload(app, &state, account_id, parent_id, path, file_name, None, 0).await?;
     Ok(Some(file))
 }
 
+fn map_google_upload_error(error: GoogleDriveError) -> String {
+    match error {
+        GoogleDriveError::InvalidName => "File name is invalid".to_owned(),
+        GoogleDriveError::InvalidId => "Upload folder is invalid".to_owned(),
+        GoogleDriveError::UploadSession => "Google Drive upload session failed".to_owned(),
+        GoogleDriveError::Cancelled => "Transfer cancelled".to_owned(),
+        GoogleDriveError::Integrity => "Transfer integrity check failed".to_owned(),
+        _ => "Google Drive upload failed".to_owned(),
+    }
+}
+
+fn upload_session_id(transfer_id: &str) -> Result<SecretId, String> {
+    SecretId::parse(format!("upload:{transfer_id}"))
+        .map_err(|_| "Transfer session identifier is invalid".to_owned())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_upload(
     app: AppHandle,
     state: &AppState,
@@ -717,6 +813,7 @@ async fn run_upload(
     path: std::path::PathBuf,
     file_name: String,
     transfer_id: Option<String>,
+    initial_transferred: u64,
 ) -> Result<DriveFileResponse, String> {
     let metadata = fs::metadata(&path).map_err(|_| "Selected file could not be read".to_owned())?;
     if !metadata.is_file() {
@@ -724,7 +821,9 @@ async fn run_upload(
     }
     let size = metadata.len();
     let client = google_client(state, &account_id)?;
+    let resuming = transfer_id.is_some();
     let progress_id = transfer_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+    let session_id = upload_session_id(&progress_id)?;
     let progress_name = file_name.clone();
     let transfers = Arc::clone(&state.transfers);
     let database = Arc::clone(&state.database);
@@ -741,6 +840,7 @@ async fn run_upload(
             id: &progress_id,
             name: &progress_name,
             direction: "upload",
+            transferred: initial_transferred,
             total: Some(size),
             account_id: &account_id,
             parent_id: parent_id.clone(),
@@ -778,28 +878,59 @@ async fn run_upload(
     };
     let control_gate = Arc::clone(&gate);
     let before_read = move || control_gate.wait();
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        client.upload_file(
-            parent_id.as_deref(),
-            &path,
-            &file_name,
-            size,
-            on_progress,
-            before_read,
-        )
-    })
-    .await
-    .map_err(|_| "Google Drive upload failed".to_owned())
-    .and_then(|result| {
-        result.map_err(|error| match error {
-            GoogleDriveError::InvalidName => "File name is invalid".to_owned(),
-            GoogleDriveError::InvalidId => "Upload folder is invalid".to_owned(),
-            GoogleDriveError::UploadSession => "Google Drive upload session failed".to_owned(),
-            GoogleDriveError::Cancelled => "Transfer cancelled".to_owned(),
-            GoogleDriveError::Integrity => "Transfer integrity check failed".to_owned(),
-            _ => "Google Drive upload failed".to_owned(),
+    let result =
+        tauri::async_runtime::spawn_blocking(move || -> Result<DriveFile, GoogleDriveError> {
+            let vault = KeyringVault;
+            let existing_session = if resuming {
+                match vault.load(&session_id) {
+                    Ok(session) => Some(session),
+                    Err(VaultError::NotFound) => None,
+                    Err(_) => return Err(GoogleDriveError::UploadSession),
+                }
+            } else {
+                let _ = vault.remove(&session_id);
+                None
+            };
+            let (session_url, offset) = if let Some(session_url) = existing_session {
+                match client.query_upload(&session_url, size)? {
+                    UploadCheck::Complete(file) => {
+                        let _ = vault.remove(&session_id);
+                        return Ok(file);
+                    }
+                    UploadCheck::Incomplete { offset } => (session_url, offset),
+                    UploadCheck::Expired => {
+                        let _ = vault.remove(&session_id);
+                        let session =
+                            client.create_upload_session(parent_id.as_deref(), &file_name, size)?;
+                        vault
+                            .store(&session_id, &session)
+                            .map_err(|_| GoogleDriveError::UploadSession)?;
+                        (session, 0)
+                    }
+                }
+            } else {
+                let session =
+                    client.create_upload_session(parent_id.as_deref(), &file_name, size)?;
+                vault
+                    .store(&session_id, &session)
+                    .map_err(|_| GoogleDriveError::UploadSession)?;
+                (session, 0)
+            };
+            let file = client.upload_to_session(
+                &session_url,
+                &path,
+                &file_name,
+                size,
+                offset,
+                on_progress,
+                before_read,
+            )?;
+            let _ = vault.remove(&session_id);
+            Ok(file)
         })
-    });
+        .await
+        .map_err(|_| "Google Drive upload failed".to_owned())
+        .and_then(|result| result.map_err(map_google_upload_error));
     match result {
         Ok(file) => {
             remove_gate(state, &progress_id);
@@ -875,6 +1006,15 @@ async fn download_google_file(
     run_download(app, &state, account_id, file_id, file_name, size, None).await
 }
 
+fn map_google_download_error(error: GoogleDriveError) -> String {
+    match error {
+        GoogleDriveError::InvalidId => "File identifier is invalid".to_owned(),
+        GoogleDriveError::Cancelled => "Transfer cancelled".to_owned(),
+        GoogleDriveError::Integrity => "Transfer integrity check failed".to_owned(),
+        _ => "Google Drive download failed".to_owned(),
+    }
+}
+
 async fn run_download(
     app: AppHandle,
     state: &AppState,
@@ -889,7 +1029,18 @@ async fn run_download(
         .path()
         .download_dir()
         .map_err(|_| "Downloads folder is unavailable".to_owned())?;
+    let checkpoint_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|_| "Download checkpoint folder is unavailable".to_owned())?
+        .join("partials");
+    fs::create_dir_all(&checkpoint_dir)
+        .map_err(|_| "Download checkpoint folder could not be created".to_owned())?;
+    let resuming = transfer_id.is_some();
     let progress_id = transfer_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+    let partial = partial_path(&checkpoint_dir, &progress_id)
+        .map_err(|_| "Transfer identifier is invalid".to_owned())?;
+    let resume_from = resume_offset(&partial, size, resuming);
     let progress_name = file_name.clone();
     let transfers = Arc::clone(&state.transfers);
     let database = Arc::clone(&state.database);
@@ -905,6 +1056,7 @@ async fn run_download(
             id: &progress_id,
             name: &progress_name,
             direction: "download",
+            transferred: resume_from,
             total: size,
             account_id: &account_id,
             parent_id: None,
@@ -943,19 +1095,47 @@ async fn run_download(
     };
     let control_gate = Arc::clone(&gate);
     let control = move || control_gate.wait().map_err(|_| GoogleDriveError::Cancelled);
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        save_download(&directory, &file_name, |writer| {
-            client.download_file(&file_id, writer, on_progress, control)
+    let result = tauri::async_runtime::spawn_blocking(move || -> Result<SavedDownload, String> {
+        let skip_download = resume_from > 0 && size.is_some_and(|total| resume_from == total);
+        if !skip_download {
+            let mut writer = if resume_from > 0 {
+                std::fs::OpenOptions::new().append(true).open(&partial)
+            } else {
+                std::fs::File::create(&partial)
+            }
+            .map_err(|_| "Download checkpoint could not be written".to_owned())?;
+            match client.download_file_range(
+                &file_id,
+                &mut writer,
+                resume_from,
+                size,
+                on_progress,
+                control,
+            ) {
+                Ok(_) => {
+                    writer
+                        .sync_all()
+                        .map_err(|_| "Download checkpoint could not be written".to_owned())?;
+                }
+                Err(error) => {
+                    let _ = writer.sync_all();
+                    drop(writer);
+                    if matches!(error, GoogleDriveError::Integrity) {
+                        let _ = std::fs::remove_file(&partial);
+                    }
+                    return Err(map_google_download_error(error));
+                }
+            }
+            drop(writer);
+        }
+        finalize_partial_download(&partial, &directory, &file_name).map_err(|error| match error {
+            TransferError::Io(_) => "Downloads folder could not be written".to_owned(),
+            TransferError::Write(_) => "Google Drive download failed".to_owned(),
         })
     })
     .await
     .map_err(|_| "Google Drive download failed".to_owned())
-    .and_then(|result| {
-        result.map_err(|error| match error {
-            TransferError::Io(_) => "Downloads folder could not be written".to_owned(),
-            TransferError::Write(_) => "Google Drive download failed".to_owned(),
-        })
-    });
+    .and_then(|result| result);
     match result {
         Ok(saved) => {
             remove_gate(state, &progress_id);
@@ -1058,13 +1238,30 @@ async fn retry_transfer(
             let file_id = row
                 .file_id
                 .ok_or_else(|| "Transfer metadata is incomplete".to_owned())?;
+            let mut total = row.total;
+            if let Ok(client) = google_client(&state, &row.account_id) {
+                let lookup_id = file_id.clone();
+                if let Ok(Ok(Some(remote_size))) =
+                    tauri::async_runtime::spawn_blocking(move || client.file_size(&lookup_id)).await
+                {
+                    if total != Some(remote_size) {
+                        if let Ok(data_dir) = app.path().app_data_dir() {
+                            if let Ok(partial) = partial_path(&data_dir.join("partials"), &retry_id)
+                            {
+                                let _ = fs::remove_file(partial);
+                            }
+                        }
+                        total = Some(remote_size);
+                    }
+                }
+            }
             let _ = run_download(
                 app,
                 &state,
                 row.account_id,
                 file_id,
                 row.name,
-                row.total,
+                total,
                 Some(retry_id),
             )
             .await?;
@@ -1073,14 +1270,25 @@ async fn retry_transfer(
             let local_path = row
                 .local_path
                 .ok_or_else(|| "Transfer metadata is incomplete".to_owned())?;
+            let local_path = std::path::PathBuf::from(local_path);
+            let mut initial_transferred = row.transferred;
+            if let Ok(metadata) = fs::metadata(&local_path) {
+                if row.total.is_some_and(|total| metadata.len() != total) {
+                    if let Ok(session_id) = upload_session_id(&retry_id) {
+                        let _ = KeyringVault.remove(&session_id);
+                    }
+                    initial_transferred = 0;
+                }
+            }
             let _ = run_upload(
                 app,
                 &state,
                 row.account_id,
                 row.parent_id,
-                std::path::PathBuf::from(local_path),
+                local_path,
                 row.name,
                 Some(retry_id),
+                initial_transferred,
             )
             .await?;
         }
@@ -1284,6 +1492,189 @@ fn rotate_webdav_token(state: State<'_, AppState>) -> Result<WebDavStatus, Strin
 }
 
 #[tauri::command]
+async fn list_local_folder(
+    state: State<'_, AppState>,
+    path: Option<String>,
+) -> Result<Vec<LocalEntryResponse>, String> {
+    let provider = configured_local_provider(&state)?;
+    let remote = local_remote_path(path.as_deref().unwrap_or(""))?;
+    let entries = provider
+        .list(&remote)
+        .await
+        .map_err(map_local_provider_error)?;
+    Ok(entries.into_iter().map(local_entry_response).collect())
+}
+
+#[tauri::command]
+async fn create_local_folder(
+    state: State<'_, AppState>,
+    parent_path: String,
+    name: String,
+) -> Result<(), String> {
+    let provider = configured_local_provider(&state)?;
+    let target = local_child_path(&parent_path, &name)?;
+    provider
+        .create_dir(&target)
+        .await
+        .map_err(map_local_provider_error)
+}
+
+#[tauri::command]
+async fn rename_local_file(
+    state: State<'_, AppState>,
+    path: String,
+    name: String,
+) -> Result<(), String> {
+    let provider = configured_local_provider(&state)?;
+    let source = local_remote_path(&path)?;
+    if source.is_root() {
+        return Err("Local root cannot be renamed".to_owned());
+    }
+    let trimmed = path.trim_matches('/');
+    let parent = trimmed
+        .rsplit_once('/')
+        .map(|(parent, _)| parent)
+        .unwrap_or("");
+    let target = local_child_path(parent, &name)?;
+    provider
+        .rename(&source, &target)
+        .await
+        .map_err(map_local_provider_error)
+}
+
+#[tauri::command]
+async fn delete_local_file(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let provider = configured_local_provider(&state)?;
+    let source = local_remote_path(&path)?;
+    if source.is_root() {
+        return Err("Local root cannot be deleted".to_owned());
+    }
+    provider
+        .delete(&source)
+        .await
+        .map_err(map_local_provider_error)
+}
+
+#[tauri::command]
+async fn upload_local_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    parent_path: String,
+) -> Result<Option<LocalEntryResponse>, String> {
+    let picked =
+        tauri::async_runtime::spawn_blocking(move || app.dialog().file().blocking_pick_file())
+            .await
+            .map_err(|_| "File picker could not be opened".to_owned())?;
+    let Some(file) = picked else {
+        return Ok(None);
+    };
+    let source_path = file
+        .into_path()
+        .map_err(|_| "Selected file path is invalid".to_owned())?;
+    let metadata =
+        fs::metadata(&source_path).map_err(|_| "Selected file could not be read".to_owned())?;
+    if !metadata.is_file() {
+        return Err("Selected item is not a file".to_owned());
+    }
+    let file_name = source_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "Selected file name is invalid".to_owned())?
+        .to_owned();
+    let provider = configured_local_provider(&state)?;
+    let target = local_child_path(&parent_path, &file_name)?;
+    match provider.stat(&target).await {
+        Ok(_) => return Err("A file or folder with that name already exists".to_owned()),
+        Err(ProviderError::NotFound) => {}
+        Err(error) => return Err(map_local_provider_error(error)),
+    }
+    let file = tokio::fs::File::open(&source_path)
+        .await
+        .map_err(|_| "Selected file could not be read".to_owned())?;
+    let entry = provider
+        .write(&target, Box::pin(file))
+        .await
+        .map_err(map_local_provider_error)?;
+    Ok(Some(local_entry_response(entry)))
+}
+
+#[tauri::command]
+async fn preview_local_file(
+    state: State<'_, AppState>,
+    path: String,
+    size: Option<u64>,
+) -> Result<tauri::ipc::Response, String> {
+    if size.is_some_and(|size| size > MAX_PREVIEW_BYTES) {
+        return Err("File is too large to preview. Download it instead.".to_owned());
+    }
+    let provider = configured_local_provider(&state)?;
+    let source = local_remote_path(&path)?;
+    if source.is_root() {
+        return Err("Local root cannot be previewed".to_owned());
+    }
+    let metadata = provider
+        .stat(&source)
+        .await
+        .map_err(map_local_provider_error)?;
+    if metadata.is_directory {
+        return Err("Folders cannot be previewed".to_owned());
+    }
+    if metadata.size.is_some_and(|size| size > MAX_PREVIEW_BYTES) {
+        return Err("File is too large to preview. Download it instead.".to_owned());
+    }
+    let reader = provider
+        .read(&source)
+        .await
+        .map_err(map_local_provider_error)?;
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_PREVIEW_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|_| "Local preview failed".to_owned())?;
+    if bytes.len() as u64 > MAX_PREVIEW_BYTES {
+        return Err("File is too large to preview. Download it instead.".to_owned());
+    }
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+async fn download_local_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+    name: String,
+) -> Result<DownloadResponse, String> {
+    let provider = configured_local_provider(&state)?;
+    let source = local_remote_path(&path)?;
+    if source.is_root() {
+        return Err("Local root cannot be downloaded".to_owned());
+    }
+    let metadata = provider
+        .stat(&source)
+        .await
+        .map_err(map_local_provider_error)?;
+    if metadata.is_directory {
+        return Err("Folders cannot be downloaded".to_owned());
+    }
+    let reader = provider
+        .read(&source)
+        .await
+        .map_err(map_local_provider_error)?;
+    let directory = app
+        .path()
+        .download_dir()
+        .map_err(|_| "Downloads folder is unavailable".to_owned())?;
+    let saved = save_download_async(&directory, &name, reader)
+        .await
+        .map_err(|error| format!("Local download failed: {error}"))?;
+    Ok(DownloadResponse {
+        file_name: saved.file_name,
+        size: saved.size,
+    })
+}
+
+#[tauri::command]
 fn list_transfers(state: State<'_, AppState>) -> Result<Vec<TransferProgressEvent>, String> {
     state
         .transfers
@@ -1292,19 +1683,50 @@ fn list_transfers(state: State<'_, AppState>) -> Result<Vec<TransferProgressEven
         .map_err(|_| "Transfer list is unavailable".to_owned())
 }
 
+fn cleanup_transfer_artifacts(app: &AppHandle, row: &TransferRow) {
+    if row.direction == "upload" {
+        if let Ok(session_id) = upload_session_id(&row.id) {
+            let _ = KeyringVault.remove(&session_id);
+        }
+    }
+    if row.direction == "download" {
+        if let Ok(data_dir) = app.path().app_data_dir() {
+            if let Ok(partial) = partial_path(&data_dir.join("partials"), &row.id) {
+                let _ = fs::remove_file(partial);
+            }
+        }
+    }
+}
+
 #[tauri::command]
-fn clear_finished_transfers(state: State<'_, AppState>) -> Result<(), String> {
-    state
-        .database
-        .lock()
-        .map_err(|_| "Account database is unavailable".to_owned())?
-        .clear_finished_transfers()
-        .map_err(|_| "Transfer history could not be cleared".to_owned())?;
+fn clear_finished_transfers(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let cleared = {
+        let database = state
+            .database
+            .lock()
+            .map_err(|_| "Account database is unavailable".to_owned())?;
+        let rows = database
+            .transfers()
+            .map_err(|_| "Transfer history could not be loaded".to_owned())?;
+        for row in rows
+            .iter()
+            .filter(|row| row.status != "running" && row.status != "paused")
+        {
+            cleanup_transfer_artifacts(&app, row);
+        }
+        database
+            .clear_finished_transfers()
+            .map_err(|_| "Transfer history could not be cleared".to_owned())?;
+        rows.into_iter()
+            .filter(|row| row.status != "running" && row.status != "paused")
+            .map(|row| row.id)
+            .collect::<Vec<_>>()
+    };
     let mut list = state
         .transfers
         .lock()
         .map_err(|_| "Transfer list is unavailable".to_owned())?;
-    list.retain(|record| record.status == "running" || record.status == "paused");
+    list.retain(|record| !cleared.contains(&record.id));
     Ok(())
 }
 
@@ -1492,7 +1914,14 @@ fn main() {
             get_webdav_status,
             start_webdav,
             stop_webdav,
-            rotate_webdav_token
+            rotate_webdav_token,
+            list_local_folder,
+            create_local_folder,
+            rename_local_file,
+            delete_local_file,
+            upload_local_file,
+            download_local_file,
+            preview_local_file
         ])
         .run(tauri::generate_context!())
         .expect("error while running Dock Drive");
@@ -1500,8 +1929,30 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{google_mount_name, TransferGate};
+    use super::{google_mount_name, local_child_path, local_remote_path, TransferGate};
     use std::sync::Arc;
+
+    #[test]
+    fn local_paths_stay_relative_and_reject_traversal() {
+        assert_eq!(
+            local_child_path("docs", "note.txt").unwrap().as_str(),
+            "docs/note.txt"
+        );
+        assert_eq!(
+            local_child_path("", "note.txt").unwrap().as_str(),
+            "note.txt"
+        );
+        for name in ["", ".", "..", "a/b", "a\\b", "bad\nname"] {
+            assert!(
+                local_child_path("docs", name).is_err(),
+                "name should be rejected: {name:?}"
+            );
+        }
+        assert!(local_remote_path("").unwrap().is_root());
+        assert!(local_remote_path("../escape").is_err());
+        assert!(local_remote_path("docs/../escape").is_err());
+        assert!(local_remote_path("docs/note.txt").is_ok());
+    }
 
     #[test]
     fn google_mount_names_are_safe_and_stable() {
