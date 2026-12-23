@@ -1,14 +1,14 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import logoText from "./assets/DockDrive-LogoText.png";
 import {
-  ArrowDown, ArrowLeft, ArrowUp, Check, ChevronDown, Cloud, Download, Eye, File, Folder, Grid2X2, HardDrive,
+  ArrowDown, ArrowLeft, ArrowUp, Check, ChevronDown, Cloud, Copy, Download, Eye, File, Folder, FolderOpen, Grid2X2, HardDrive,
   Info, LayoutDashboard, List, LockKeyhole, MoreHorizontal, Music2, Pause, Pencil, Play, Plus,
-  RefreshCw, Search, Settings, Shuffle, Trash2, Upload, UserRound, X
+  RefreshCw, Search, Server, Settings, Shuffle, Trash2, Upload, UserRound, X
 } from "lucide-react";
 
-type Page = "Overview" | "Files" | "Transfers" | "Sync" | "Accounts";
+type Page = "Overview" | "Files" | "Transfers" | "Sync" | "Accounts" | "Settings";
 
 const nav = [
   ["Overview", LayoutDashboard], ["Files", File], ["Transfers", Shuffle], ["Sync", RefreshCw],
@@ -24,7 +24,7 @@ const providers = [
 function Sidebar({ page, setPage }: { page: Page; setPage: (page: Page) => void }) {
   return <aside className="flex w-56 shrink-0 flex-col border-r border-line bg-panel px-3 py-5">
     <div className="mb-7 px-3"><img src={logoText} alt="Dock Drive" className="h-10 w-auto" /></div>
-    <nav className="space-y-1">{nav.map(([name, Icon]) => <button key={name} onClick={() => name !== "Settings" && setPage(name)} className={`nav-item ${page === name ? "active" : ""}`}><Icon size={17} />{name}</button>)}</nav>
+    <nav className="space-y-1">{nav.map(([name, Icon]) => <button key={name} onClick={() => setPage(name)} className={`nav-item ${page === name ? "active" : ""}`}><Icon size={17} />{name}</button>)}</nav>
     <div className="mt-auto flex items-center gap-2 px-3 text-xs text-slate-600"><span className="h-2.5 w-2.5 rounded-full bg-emerald-500" />Local Server Connected</div>
   </aside>;
 }
@@ -524,6 +524,7 @@ function DesktopTransfers() {
 function DesktopOverview({ onOpenAccounts }: { onOpenAccounts: () => void }) {
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [entries, setEntries] = useState<AccountQuota[]>([]);
+  const [localRoot, setLocalRoot] = useState<LocalRootStatus | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [loaded, setLoaded] = useState(false);
@@ -534,6 +535,7 @@ function DesktopOverview({ onOpenAccounts }: { onOpenAccounts: () => void }) {
     try {
       const list = await invoke<Account[]>("list_google_accounts");
       setAccounts(list);
+      setLocalRoot(await invoke<LocalRootStatus>("get_local_root_status").catch(() => null));
       const results = await Promise.all(list.map(async account => {
         try {
           const quota = await invoke<GoogleQuota>("get_google_storage_quota", { accountId: account.id });
@@ -571,7 +573,7 @@ function DesktopOverview({ onOpenAccounts }: { onOpenAccounts: () => void }) {
       {loading && !loaded ? <p className="text-sm text-slate-600">Loading storage...</p> : error ? <p className="rounded-md bg-red-50 p-2 text-xs text-red-700">{error}</p> : accounts.length === 0 ? <div><p className="text-sm text-slate-700">No account connected</p><button className="primary-button mt-3" onClick={onOpenAccounts}>Connect account</button></div> : <div className="grid gap-3 md:grid-cols-2">{entries.map(entry => <GoogleAccountRow key={entry.account.id} entry={entry} />)}</div>}
     </div>
     <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2">
-      {[["Telegram", "T", "bg-sky-500"], ["Local", "L", "bg-slate-600"]].map(([name, letter, tone]) => <div className="card p-4" key={name}><div className="mb-4 flex items-center gap-3 font-semibold"><span className={`flex h-6 w-6 items-center justify-center rounded-full ${tone} text-xs font-bold text-white`}>{letter}</span>{name}</div><p className="text-sm text-slate-600">No account connected</p></div>)}
+      {[["Telegram", "T", "bg-sky-500"], ["Local", "L", "bg-slate-600"]].map(([name, letter, tone]) => <div className="card p-4" key={name}><div className="mb-4 flex items-center gap-3 font-semibold"><span className={`flex h-6 w-6 items-center justify-center rounded-full ${tone} text-xs font-bold text-white`}>{letter}</span>{name}</div>{name === "Local" && localRoot?.configured ? <><p className="text-sm text-emerald-600">Connected</p><p className="mt-1 break-all text-xs text-slate-600">{localRoot.path}</p></> : <p className="text-sm text-slate-600">No account connected</p>}</div>)}
     </div>
     <div className="mt-4 grid gap-3 lg:grid-cols-[1.35fr_1fr]">
       <section className="card p-4"><h2 className="font-semibold">Recent Activity</h2><p className="mt-4 text-sm text-slate-600">No recent activity yet.</p></section>
@@ -580,6 +582,221 @@ function DesktopOverview({ onOpenAccounts }: { onOpenAccounts: () => void }) {
   </PageFrame>;
 }
 
+type LocalRootStatus = { configured: boolean; path: string | null };
+type WebDavStatus = { running: boolean; url: string | null; token: string | null; port: number; mounts: string[]; warnings: string[] };
+
+function SettingsPage() {
+  const [localRoot, setLocalRoot] = useState<LocalRootStatus>({ configured: false, path: null });
+  const [path, setPath] = useState("");
+  const [webdav, setWebdav] = useState<WebDavStatus>({ running: false, url: null, token: null, port: 4918, mounts: [], warnings: [] });
+  const [port, setPort] = useState("4918");
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [picking, setPicking] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [removing, setRemoving] = useState(false);
+  const [removeConfirm, setRemoveConfirm] = useState(false);
+  const [starting, setStarting] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const [rotating, setRotating] = useState(false);
+  const [showToken, setShowToken] = useState(false);
+  const tokenRef = useRef<HTMLInputElement>(null);
+
+  const refreshWebdav = async () => {
+    setWebdav(await invoke<WebDavStatus>("get_webdav_status"));
+  };
+
+  const load = useCallback(async () => {
+    if (!isTauri) return;
+    try {
+      const [root, dav] = await Promise.all([
+        invoke<LocalRootStatus>("get_local_root_status"),
+        invoke<WebDavStatus>("get_webdav_status")
+      ]);
+      setLocalRoot(root);
+      setPath(root.path ?? "");
+      setWebdav(dav);
+      setPort(String(dav.port));
+    } catch (reason) {
+      setError(String(reason));
+    }
+  }, []);
+
+  useEffect(() => { void load(); }, [load]);
+
+  const pickFolder = async () => {
+    setPicking(true);
+    setError("");
+    setNotice("");
+    try {
+      const picked = await invoke<string | null>("pick_local_root_folder");
+      if (picked) setPath(picked);
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setPicking(false);
+    }
+  };
+
+  const saveRoot = async () => {
+    if (!path.trim()) return;
+    setSaving(true);
+    setError("");
+    setNotice("");
+    try {
+      const root = await invoke<LocalRootStatus>("set_local_root", { path });
+      setLocalRoot(root);
+      setPath(root.path ?? "");
+      await refreshWebdav();
+      setNotice("Local root saved. Start WebDAV again to apply it.");
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const removeRoot = async () => {
+    setRemoving(true);
+    setError("");
+    setNotice("");
+    try {
+      const root = await invoke<LocalRootStatus>("remove_local_root");
+      setLocalRoot(root);
+      setPath("");
+      setRemoveConfirm(false);
+      await refreshWebdav();
+      setNotice("Local root removed. Files in the folder were not deleted.");
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setRemoving(false);
+    }
+  };
+
+  const startServer = async () => {
+    const parsed = Number(port);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+      setError("Port must be an integer between 1 and 65535.");
+      return;
+    }
+    setStarting(true);
+    setError("");
+    setNotice("");
+    try {
+      const status = await invoke<WebDavStatus>("start_webdav", { port: parsed });
+      setWebdav(status);
+      setPort(String(status.port));
+      setShowToken(false);
+      setNotice(status.warnings.length > 0 ? "WebDAV started with warnings." : "WebDAV server started.");
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  const stopServer = async () => {
+    setStopping(true);
+    setError("");
+    setNotice("");
+    try {
+      const status = await invoke<WebDavStatus>("stop_webdav");
+      setWebdav(status);
+      setShowToken(false);
+      setNotice("WebDAV server stopped.");
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setStopping(false);
+    }
+  };
+
+  const rotateToken = async () => {
+    setRotating(true);
+    setError("");
+    setNotice("");
+    try {
+      const status = await invoke<WebDavStatus>("rotate_webdav_token");
+      setWebdav(status);
+      setShowToken(true);
+      setNotice("Bearer token rotated. Update connected WebDAV clients.");
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setRotating(false);
+    }
+  };
+
+  const copyToken = async () => {
+    if (!webdav.token) return;
+    try {
+      await navigator.clipboard.writeText(webdav.token);
+      setNotice("Bearer token copied.");
+    } catch {
+      tokenRef.current?.select();
+      if (document.execCommand("copy")) setNotice("Bearer token copied.");
+      else setError("Could not copy token. Select it manually.");
+    }
+  };
+
+  return <PageFrame title="Settings" subtitle="Local storage and loopback WebDAV access.">
+    {!isTauri && <div className="card max-w-3xl p-5 text-sm text-slate-600">Local root and WebDAV settings are available in the Tauri desktop app.</div>}
+    {isTauri && <>
+      {error && <p className="mb-4 max-w-3xl rounded-md bg-red-50 p-3 text-sm text-red-700">{error}</p>}
+      {notice && <p className="mb-4 max-w-3xl rounded-md bg-emerald-50 p-3 text-sm text-emerald-700">{notice}</p>}
+      <section className="card max-w-3xl p-5">
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="flex h-10 w-10 items-center justify-center rounded-full bg-slate-100 text-slate-700"><FolderOpen size={19} /></span>
+          <div className="mr-auto"><h2 className="font-semibold">Local Storage</h2><p className="text-sm text-slate-600">Choose the folder Dock Drive can access through local storage and WebDAV.</p></div>
+          <span className={`text-xs ${localRoot.configured ? "text-emerald-600" : "text-slate-500"}`}>{localRoot.configured ? "Connected" : "Not configured"}</span>
+        </div>
+        {localRoot.configured && localRoot.path && <p className="mt-3 break-all rounded-md bg-slate-50 p-2 text-xs text-slate-700">Root: {localRoot.path}</p>}
+        <div className="mt-4 flex flex-wrap gap-2">
+          <input value={path} onChange={event => setPath(event.target.value)} aria-label="Local storage folder" placeholder="C:\\Users\\you\\DockDrive" className="h-9 min-w-[240px] flex-1 rounded-md border border-line px-3 text-sm outline-none focus:border-blue-500" />
+          <button type="button" className="icon-button w-auto gap-2 px-3 disabled:opacity-50" disabled={picking || saving || removing} onClick={() => void pickFolder()}><FolderOpen size={16} />{picking ? "Opening..." : "Browse"}</button>
+          <button type="button" className="primary-button disabled:bg-slate-400" disabled={saving || removing || !path.trim()} onClick={() => void saveRoot()}>{saving ? "Saving..." : localRoot.configured ? "Change root" : "Save root"}</button>
+        </div>
+        {localRoot.configured && <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-line pt-3">
+          {!removeConfirm ? <button type="button" className="rounded-md border border-line px-3 py-1.5 text-sm text-red-600 hover:bg-red-50" onClick={() => setRemoveConfirm(true)}>Disconnect local root</button> : <>
+            <span className="text-sm text-slate-700">Remove this local root from Dock Drive? Files in the folder will not be deleted.</span>
+            <button type="button" className="rounded-md border border-line px-3 py-1.5 text-sm hover:bg-slate-50 disabled:opacity-50" disabled={removing} onClick={() => setRemoveConfirm(false)}>Cancel</button>
+            <button type="button" className="rounded-md bg-red-600 px-3 py-1.5 text-sm text-white hover:bg-red-700 disabled:bg-red-300" disabled={removing} onClick={() => void removeRoot()}>{removing ? "Removing..." : "Remove root"}</button>
+          </>}
+        </div>}
+      </section>
+      <section className="card mt-4 max-w-3xl p-5">
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="flex h-10 w-10 items-center justify-center rounded-full bg-blue-50 text-blue-600"><Server size={19} /></span>
+          <div className="mr-auto"><h2 className="font-semibold">WebDAV Server</h2><p className="text-sm text-slate-600">Authenticated loopback endpoint exposing mounted storage roots. Bind address is always 127.0.0.1.</p></div>
+          <span className={`flex items-center gap-1.5 text-xs ${webdav.running ? "text-emerald-600" : "text-slate-500"}`}><span className={`h-2 w-2 rounded-full ${webdav.running ? "bg-emerald-500" : "bg-slate-300"}`} />{webdav.running ? "Running" : "Stopped"}</span>
+        </div>
+        {!webdav.running ? <div className="mt-4 flex flex-wrap items-end gap-2">
+          <label className="text-xs font-medium text-slate-700">Loopback port<input type="number" min={1} max={65535} value={port} onChange={event => setPort(event.target.value)} className="mt-1 block h-9 w-28 rounded-md border border-line px-3 text-sm outline-none focus:border-blue-500" /></label>
+          <button type="button" className="primary-button disabled:cursor-not-allowed disabled:bg-slate-400" disabled={starting || stopping} onClick={() => void startServer()}><Play size={16} />{starting ? "Starting..." : "Start server"}</button>
+          <p className="w-full text-xs text-slate-600">Start requires a configured local root or connected Google Drive account.</p>
+        </div> : <>
+          <dl className="mt-4 space-y-3 text-sm">
+            <div><dt className="mb-1 text-xs font-semibold text-slate-700">Endpoint</dt><dd><input readOnly value={webdav.url ?? ""} aria-label="WebDAV endpoint" className="h-9 w-full rounded-md border border-line bg-slate-50 px-3 font-mono text-xs" /></dd></div>
+            <div><dt className="mb-1 text-xs font-semibold text-slate-700">Bearer token</dt><dd className="flex flex-wrap gap-2">
+              <input ref={tokenRef} readOnly type={showToken ? "text" : "password"} value={webdav.token ?? ""} aria-label="WebDAV bearer token" className="h-9 min-w-[240px] flex-1 rounded-md border border-line bg-slate-50 px-3 font-mono text-xs" />
+              <button type="button" className="icon-button w-auto gap-2 px-3" onClick={() => setShowToken(prev => !prev)}><Eye size={16} />{showToken ? "Hide" : "Show"}</button>
+              <button type="button" className="icon-button w-auto gap-2 px-3" onClick={() => void copyToken()}><Copy size={16} />Copy</button>
+            </dd></div>
+          </dl>
+          {webdav.mounts.length > 0 && <div className="mt-4"><p className="mb-2 text-xs font-semibold text-slate-700">Mounted roots</p><div className="flex flex-wrap gap-2">{webdav.mounts.map(mount => <span key={mount} className="rounded bg-blue-50 px-2 py-1 font-mono text-xs text-blue-700">/{mount}</span>)}</div></div>}
+          {webdav.warnings.length > 0 && <ul className="mt-4 space-y-1 rounded-md bg-amber-50 p-3 text-xs text-amber-800">{webdav.warnings.map(warning => <li key={warning}>{warning}</li>)}</ul>}
+          <div className="mt-4 flex flex-wrap gap-2 border-t border-line pt-3">
+            <button type="button" className="rounded-md border border-line px-3 py-1.5 text-sm hover:bg-slate-50 disabled:opacity-50" disabled={rotating || stopping} onClick={() => void rotateToken()}><RefreshCw size={15} className="mr-1.5 inline" />{rotating ? "Rotating..." : "Rotate token"}</button>
+            <button type="button" className="rounded-md border border-line px-3 py-1.5 text-sm text-red-600 hover:bg-red-50 disabled:opacity-50" disabled={stopping || rotating} onClick={() => void stopServer()}><X size={15} className="mr-1.5 inline" />{stopping ? "Stopping..." : "Stop server"}</button>
+          </div>
+          <p className="mt-3 text-xs text-slate-600">Use the token in the Authorization: Bearer header. Tokens are session-only and change when the server restarts or the token is rotated. Do not put the token in a URL.</p>
+        </>}
+      </section>
+    </>}
+  </PageFrame>;
+}
+
 function PageFrame({ title, subtitle, toolbar, children }: { title: string; subtitle?: string; toolbar?: React.ReactNode; children: React.ReactNode }) { return <main className="flex min-w-0 flex-1 flex-col"><header className="flex min-h-20 items-center justify-between gap-3 border-b border-line px-5"><div><h1 className="text-2xl font-bold tracking-tight">{title}</h1>{subtitle && <p className="mt-1 text-sm text-slate-700">{subtitle}</p>}</div>{toolbar && <div className="flex flex-wrap items-center justify-end gap-2">{toolbar}</div>}</header><div className="min-w-0 p-5">{children}</div></main>; }
 
-export function App() { const [page, setPage] = useState<Page>("Overview"); return <div className="flex min-h-screen bg-white"><Sidebar page={page} setPage={setPage} />{page === "Overview" && (isTauri ? <DesktopOverview onOpenAccounts={() => setPage("Accounts")} /> : <Overview />)}{page === "Files" && (isTauri ? <GoogleFiles onOpenAccounts={() => setPage("Accounts")} /> : <Files />)}{page === "Transfers" && (isTauri ? <DesktopTransfers /> : <Transfers />)}{page === "Sync" && <Sync />}{page === "Accounts" && <Accounts />}</div>; }
+export function App() { const [page, setPage] = useState<Page>("Overview"); return <div className="flex min-h-screen bg-white"><Sidebar page={page} setPage={setPage} />{page === "Overview" && (isTauri ? <DesktopOverview onOpenAccounts={() => setPage("Accounts")} /> : <Overview />)}{page === "Files" && (isTauri ? <GoogleFiles onOpenAccounts={() => setPage("Accounts")} /> : <Files />)}{page === "Transfers" && (isTauri ? <DesktopTransfers /> : <Transfers />)}{page === "Sync" && <Sync />}{page === "Accounts" && <Accounts />}{page === "Settings" && <SettingsPage />}</div>; }

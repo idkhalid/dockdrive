@@ -2,10 +2,16 @@ use dockdrive_core::{
     db::{Account, Database, TransferRow},
     transfer::{save_download, TransferError},
     vault::{KeyringVault, SecretId, Vault, VaultError},
+    vfs::{StorageRoot, VfsResolver},
+    webdav::{bind_loopback, RunningServer},
 };
-use dockdrive_providers::gdrive::{
-    api::{DriveFile, FilePage, GoogleDriveClient, GoogleDriveError, StorageQuota},
-    oauth::{revoke_refresh_token, GoogleOAuthFlow},
+use dockdrive_providers::{
+    gdrive::{
+        api::{DriveFile, FilePage, GoogleDriveClient, GoogleDriveError, StorageQuota},
+        oauth::{revoke_refresh_token, GoogleOAuthFlow},
+    },
+    local::LocalProvider,
+    RemotePath,
 };
 use std::{
     collections::HashMap,
@@ -19,6 +25,13 @@ use tauri_plugin_opener::OpenerExt;
 use uuid::Uuid;
 
 const MAX_PREVIEW_BYTES: u64 = 50 * 1024 * 1024;
+const LOCAL_ROOT_ACCOUNT_ID: &str = "local";
+const LOCAL_ROOT_ID: &str = "local-root";
+const LOCAL_ROOT_MOUNT: &str = "local";
+const LOCAL_ROOT_CREDENTIAL_REFERENCE: &str = "local";
+const SETTING_LOCAL_ROOT: &str = "local.root_path";
+const SETTING_WEBDAV_PORT: &str = "webdav.port";
+const DEFAULT_WEBDAV_PORT: u16 = 4918;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GateState {
@@ -89,6 +102,7 @@ struct AppState {
     database: Arc<Mutex<Database>>,
     transfers: Arc<Mutex<Vec<TransferProgressEvent>>>,
     controls: Arc<Mutex<HashMap<String, Arc<TransferGate>>>>,
+    webdav: Arc<Mutex<Option<RunningServer>>>,
 }
 
 #[derive(serde::Serialize)]
@@ -147,6 +161,207 @@ struct TransferStart<'a> {
     parent_id: Option<String>,
     file_id: Option<String>,
     local_path: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct LocalRootStatus {
+    configured: bool,
+    path: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct WebDavStatus {
+    running: bool,
+    url: Option<String>,
+    token: Option<String>,
+    port: u16,
+    mounts: Vec<String>,
+    warnings: Vec<String>,
+}
+
+fn display_local_path(path: &std::path::Path) -> String {
+    let text = path.to_string_lossy().to_string();
+    text.strip_prefix("\\\\?\\").unwrap_or(&text).to_owned()
+}
+
+fn google_mount_name(account_id: &str) -> String {
+    let suffix: String = account_id
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .take(8)
+        .collect();
+    format!("gdrive-{}", suffix.to_ascii_lowercase())
+}
+
+fn ensure_google_storage_root(database: &Database, account_id: &str) -> Result<(), String> {
+    let roots = database
+        .storage_roots()
+        .map_err(|_| "Storage root database is unavailable".to_owned())?;
+    if roots
+        .iter()
+        .any(|root| root.provider == "google_drive" && root.account_id == account_id)
+    {
+        return Ok(());
+    }
+    let root = StorageRoot::new(
+        format!("gdrive-{account_id}"),
+        google_mount_name(account_id),
+        "google_drive",
+        account_id,
+        RemotePath::root(),
+    )
+    .map_err(|_| "Google Drive storage root is invalid".to_owned())?;
+    database
+        .save_storage_root(&root)
+        .map_err(|_| "Google Drive storage root could not be stored".to_owned())
+}
+
+fn webdav_status(state: &AppState) -> Result<WebDavStatus, String> {
+    let running = state
+        .webdav
+        .lock()
+        .map_err(|_| "WebDAV server state is unavailable".to_owned())?;
+    if let Some(server) = running.as_ref() {
+        return Ok(WebDavStatus {
+            running: true,
+            url: Some(format!("http://{}/", server.addr)),
+            token: server.token(),
+            port: server.addr.port(),
+            mounts: server.mounts.clone(),
+            warnings: server.warnings.clone(),
+        });
+    }
+    let port = state
+        .database
+        .lock()
+        .map_err(|_| "Account database is unavailable".to_owned())?
+        .get_setting(SETTING_WEBDAV_PORT)
+        .map_err(|_| "Account database is unavailable".to_owned())?
+        .and_then(|value| value.parse::<u16>().ok())
+        .filter(|port| *port != 0)
+        .unwrap_or(DEFAULT_WEBDAV_PORT);
+    Ok(WebDavStatus {
+        running: false,
+        url: None,
+        token: None,
+        port,
+        mounts: Vec::new(),
+        warnings: Vec::new(),
+    })
+}
+
+fn local_root_status(state: &AppState) -> Result<LocalRootStatus, String> {
+    let database = state
+        .database
+        .lock()
+        .map_err(|_| "Account database is unavailable".to_owned())?;
+    let path = database
+        .get_setting(SETTING_LOCAL_ROOT)
+        .map_err(|_| "Account database is unavailable".to_owned())?;
+    let configured = path.is_some()
+        && database
+            .storage_roots()
+            .map_err(|_| "Account database is unavailable".to_owned())?
+            .iter()
+            .any(|root| root.id == LOCAL_ROOT_ID);
+    Ok(LocalRootStatus { configured, path })
+}
+
+fn build_vfs_resolver(state: &AppState) -> Result<(VfsResolver, Vec<String>), String> {
+    let (roots, local_path, google_ids) = {
+        let database = state
+            .database
+            .lock()
+            .map_err(|_| "Account database is unavailable".to_owned())?;
+        let roots = database
+            .storage_roots()
+            .map_err(|_| "Storage roots could not be loaded".to_owned())?;
+        let local_path = database
+            .get_setting(SETTING_LOCAL_ROOT)
+            .map_err(|_| "Local root setting could not be loaded".to_owned())?;
+        let google_ids = database
+            .google_accounts()
+            .map_err(|_| "Google accounts could not be loaded".to_owned())?
+            .into_iter()
+            .map(|account| account.id)
+            .collect::<Vec<_>>();
+        (roots, local_path, google_ids)
+    };
+
+    let mut resolver = VfsResolver::new();
+    let mut warnings = Vec::new();
+    for root in roots {
+        match root.provider.as_str() {
+            "local" => {
+                let Some(path) = local_path.as_ref() else {
+                    warnings.push(format!(
+                        "Local mount '{}' skipped: root path is not configured",
+                        root.name
+                    ));
+                    continue;
+                };
+                match LocalProvider::new(std::path::PathBuf::from(path)) {
+                    Ok(provider) => {
+                        if let Err(error) = resolver.mount(root.clone(), Arc::new(provider)) {
+                            warnings.push(format!("Mount '{}' failed: {error}", root.name));
+                        }
+                    }
+                    Err(_) => warnings.push(format!(
+                        "Local mount '{}' skipped: folder is unavailable",
+                        root.name
+                    )),
+                }
+            }
+            "google_drive" => {
+                if !google_ids.contains(&root.account_id) {
+                    warnings.push(format!(
+                        "Google mount '{}' skipped: account was not found",
+                        root.name
+                    ));
+                    continue;
+                }
+                let refresh_token = match google_refresh_token(state, &root.account_id) {
+                    Ok(token) => token,
+                    Err(message) => {
+                        warnings.push(format!("Google mount '{}' skipped: {message}", root.name));
+                        continue;
+                    }
+                };
+                let Ok(client_id) = env::var("DOCKDRIVE_GOOGLE_CLIENT_ID") else {
+                    warnings.push(format!(
+                        "Google mount '{}' skipped: Google OAuth is not configured",
+                        root.name
+                    ));
+                    continue;
+                };
+                let client_secret = env::var("DOCKDRIVE_GOOGLE_CLIENT_SECRET").ok();
+                let client = Arc::new(GoogleDriveClient::new(
+                    client_id,
+                    client_secret,
+                    refresh_token,
+                ));
+                if let Err(error) = resolver.mount(root.clone(), client) {
+                    warnings.push(format!("Mount '{}' failed: {error}", root.name));
+                }
+            }
+            provider => warnings.push(format!(
+                "Mount '{}' skipped: unsupported provider '{provider}'",
+                root.name
+            )),
+        }
+    }
+    Ok((resolver, warnings))
+}
+
+async fn stop_running_webdav(state: &AppState) {
+    let server = state
+        .webdav
+        .lock()
+        .ok()
+        .and_then(|mut running| running.take());
+    if let Some(server) = server {
+        server.shutdown().await;
+    }
 }
 
 fn transfer_start(
@@ -892,6 +1107,183 @@ fn file_page_response(page: FilePage) -> FilePageResponse {
 }
 
 #[tauri::command]
+fn get_local_root_status(state: State<'_, AppState>) -> Result<LocalRootStatus, String> {
+    local_root_status(&state)
+}
+
+#[tauri::command]
+async fn pick_local_root_folder(app: AppHandle) -> Result<Option<String>, String> {
+    let picked =
+        tauri::async_runtime::spawn_blocking(move || app.dialog().file().blocking_pick_folder())
+            .await
+            .map_err(|_| "Folder picker could not be opened".to_owned())?;
+    let Some(folder) = picked else {
+        return Ok(None);
+    };
+    let path = folder
+        .into_path()
+        .map_err(|_| "Selected folder path is invalid".to_owned())?;
+    Ok(Some(display_local_path(&path)))
+}
+
+#[tauri::command]
+async fn set_local_root(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<LocalRootStatus, String> {
+    let path = path.trim().to_owned();
+    if path.is_empty() {
+        return Err("Enter or choose a local folder first".to_owned());
+    }
+    let provider = tauri::async_runtime::spawn_blocking(move || {
+        LocalProvider::new(std::path::PathBuf::from(path))
+    })
+    .await
+    .map_err(|_| "Local folder could not be checked".to_owned())?
+    .map_err(|_| "Local folder could not be created or accessed".to_owned())?;
+    let stored_path = display_local_path(provider.root());
+    {
+        let database = state
+            .database
+            .lock()
+            .map_err(|_| "Account database is unavailable".to_owned())?;
+        database
+            .set_setting(SETTING_LOCAL_ROOT, &stored_path)
+            .map_err(|_| "Local root setting could not be saved".to_owned())?;
+        database
+            .save_account(
+                LOCAL_ROOT_ACCOUNT_ID,
+                "local",
+                LOCAL_ROOT_ACCOUNT_ID,
+                LOCAL_ROOT_CREDENTIAL_REFERENCE,
+                "Local Storage",
+            )
+            .map_err(|_| "Local account could not be saved".to_owned())?;
+        let root = StorageRoot::new(
+            LOCAL_ROOT_ID,
+            LOCAL_ROOT_MOUNT,
+            "local",
+            LOCAL_ROOT_ACCOUNT_ID,
+            RemotePath::root(),
+        )
+        .map_err(|_| "Local storage root is invalid".to_owned())?;
+        database
+            .save_storage_root(&root)
+            .map_err(|_| "Local storage root could not be saved".to_owned())?;
+    }
+    stop_running_webdav(&state).await;
+    local_root_status(&state)
+}
+
+#[tauri::command]
+async fn remove_local_root(state: State<'_, AppState>) -> Result<LocalRootStatus, String> {
+    {
+        let database = state
+            .database
+            .lock()
+            .map_err(|_| "Account database is unavailable".to_owned())?;
+        database
+            .delete_account(LOCAL_ROOT_ACCOUNT_ID)
+            .map_err(|_| "Local account could not be removed".to_owned())?;
+        database
+            .delete_setting(SETTING_LOCAL_ROOT)
+            .map_err(|_| "Local root setting could not be removed".to_owned())?;
+    }
+    stop_running_webdav(&state).await;
+    local_root_status(&state)
+}
+
+#[tauri::command]
+fn get_webdav_status(state: State<'_, AppState>) -> Result<WebDavStatus, String> {
+    webdav_status(&state)
+}
+
+#[tauri::command]
+async fn start_webdav(state: State<'_, AppState>, port: u16) -> Result<WebDavStatus, String> {
+    if port == 0 {
+        return Err("WebDAV port must be between 1 and 65535".to_owned());
+    }
+    if state
+        .webdav
+        .lock()
+        .map_err(|_| "WebDAV server state is unavailable".to_owned())?
+        .is_some()
+    {
+        return webdav_status(&state);
+    }
+    let (resolver, warnings) = build_vfs_resolver(&state)?;
+    if resolver.mounts().is_empty() {
+        return Err(
+            "Connect a local folder or Google Drive account before starting WebDAV".to_owned(),
+        );
+    }
+    let mut server = bind_loopback(resolver, port)
+        .await
+        .map_err(|error| format!("WebDAV server could not bind 127.0.0.1:{port}: {error}"))?;
+    server.warnings = warnings;
+    {
+        let database = state
+            .database
+            .lock()
+            .map_err(|_| "Account database is unavailable".to_owned())?;
+        database
+            .set_setting(SETTING_WEBDAV_PORT, &port.to_string())
+            .map_err(|_| "WebDAV port setting could not be saved".to_owned())?;
+    }
+    let mut server = Some(server);
+    let existing = {
+        let mut running = state
+            .webdav
+            .lock()
+            .map_err(|_| "WebDAV server state is unavailable".to_owned())?;
+        if let Some(existing) = running.as_ref() {
+            Some(WebDavStatus {
+                running: true,
+                url: Some(format!("http://{}/", existing.addr)),
+                token: existing.token(),
+                port: existing.addr.port(),
+                mounts: existing.mounts.clone(),
+                warnings: existing.warnings.clone(),
+            })
+        } else {
+            *running = server.take();
+            None
+        }
+    };
+    if let Some(status) = existing {
+        if let Some(server) = server {
+            server.shutdown().await;
+        }
+        return Ok(status);
+    }
+    webdav_status(&state)
+}
+
+#[tauri::command]
+async fn stop_webdav(state: State<'_, AppState>) -> Result<WebDavStatus, String> {
+    stop_running_webdav(&state).await;
+    webdav_status(&state)
+}
+
+#[tauri::command]
+fn rotate_webdav_token(state: State<'_, AppState>) -> Result<WebDavStatus, String> {
+    {
+        let running = state
+            .webdav
+            .lock()
+            .map_err(|_| "WebDAV server state is unavailable".to_owned())?;
+        let server = running
+            .as_ref()
+            .ok_or_else(|| "WebDAV server is not running".to_owned())?;
+        server
+            .auth
+            .rotate()
+            .map_err(|_| "WebDAV token could not be rotated".to_owned())?;
+    }
+    webdav_status(&state)
+}
+
+#[tauri::command]
 fn list_transfers(state: State<'_, AppState>) -> Result<Vec<TransferProgressEvent>, String> {
     state
         .transfers
@@ -1015,15 +1407,21 @@ fn complete_google_connect(
     vault
         .store(&secret_id, &credentials.refresh_token)
         .map_err(|_| "Credential vault is locked or unavailable".to_owned())?;
-    let result = database
-        .lock()
-        .map_err(|_| "Account database is unavailable".to_owned())?
-        .save_google_account(
+    let result = {
+        let database = database
+            .lock()
+            .map_err(|_| "Account database is unavailable".to_owned())?;
+        let result = database.save_google_account(
             &account_id,
             &credentials.provider_account_id,
             &reference,
             &credentials.email,
         );
+        if result.is_ok() {
+            let _ = ensure_google_storage_root(&database, &account_id);
+        }
+        result
+    };
     if result.is_err() {
         let _ = vault.remove(&secret_id);
         return Err("Account persistence failed".to_owned());
@@ -1048,6 +1446,14 @@ fn main() {
             fs::create_dir_all(&data_dir)?;
             let database = Database::open(&data_dir.join("dockdrive.sqlite3"))?;
             database.interrupt_running_transfers()?;
+            let google_ids = database
+                .google_accounts()?
+                .into_iter()
+                .map(|account| account.id)
+                .collect::<Vec<_>>();
+            for account_id in google_ids {
+                let _ = ensure_google_storage_root(&database, &account_id);
+            }
             let initial_transfers = database
                 .transfers()?
                 .iter()
@@ -1057,6 +1463,7 @@ fn main() {
                 database: Arc::new(Mutex::new(database)),
                 transfers: Arc::new(Mutex::new(initial_transfers)),
                 controls: Arc::new(Mutex::new(HashMap::new())),
+                webdav: Arc::new(Mutex::new(None)),
             });
             Ok(())
         })
@@ -1077,7 +1484,15 @@ fn main() {
             resume_transfer,
             cancel_transfer,
             connect_google_drive,
-            disconnect_google_drive
+            disconnect_google_drive,
+            get_local_root_status,
+            pick_local_root_folder,
+            set_local_root,
+            remove_local_root,
+            get_webdav_status,
+            start_webdav,
+            stop_webdav,
+            rotate_webdav_token
         ])
         .run(tauri::generate_context!())
         .expect("error while running Dock Drive");
@@ -1085,8 +1500,20 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::TransferGate;
+    use super::{google_mount_name, TransferGate};
     use std::sync::Arc;
+
+    #[test]
+    fn google_mount_names_are_safe_and_stable() {
+        assert_eq!(
+            google_mount_name("A1B2C3D4-0000-0000-0000-000000000000"),
+            "gdrive-a1b2c3d4"
+        );
+        assert_eq!(google_mount_name("---"), "gdrive-");
+        assert!(google_mount_name("account/with\\bad")
+            .chars()
+            .all(|character| { character.is_ascii_alphanumeric() || character == '-' }));
+    }
 
     #[test]
     fn paused_gate_resumes_waiters() {

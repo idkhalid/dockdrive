@@ -5,7 +5,17 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+axum.workspace = true
+bytes.workspace = true
+dav-server.workspace = true
 dockdrive-providers = { path = "../providers" }
 keyring.workspace = true
 rusqlite.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true

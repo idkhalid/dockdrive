@@ -30,4 +30,4 @@
 
 ## Scope
 
-WebDAV, VFS root mapping, and Sync are not implemented yet. Google Drive `write` creates a new file (duplicate names are not overwritten), and checksum verification is not exposed through the trait yet.
+VFS root mapping and the loopback WebDAV server are now covered in `docs/VFS-Root-WebDAV.md`. Tauri/UI startup for WebDAV and Sync are not implemented yet. Google Drive `write` creates a new file (duplicate names are not overwritten), and checksum verification is not exposed through the trait yet.

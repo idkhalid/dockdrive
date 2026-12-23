@@ -1,3 +1,5 @@
+use crate::vfs::StorageRoot;
+use dockdrive_providers::RemotePath;
 use rusqlite::{Connection, OptionalExtension};
 use std::path::Path;
 
@@ -13,6 +15,14 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "003_transfers.sql",
         include_str!("migrations/003_transfers.sql"),
+    ),
+    (
+        "004_storage_roots.sql",
+        include_str!("migrations/004_storage_roots.sql"),
+    ),
+    (
+        "005_app_settings.sql",
+        include_str!("migrations/005_app_settings.sql"),
     ),
 ];
 
@@ -37,6 +47,23 @@ impl Database {
         Ok(database)
     }
 
+    pub fn save_account(
+        &self,
+        id: &str,
+        provider: &str,
+        provider_account_id: &str,
+        credential: &str,
+        display_name: &str,
+    ) -> Result<(), rusqlite::Error> {
+        self.connection.execute(
+            "INSERT INTO accounts (id, provider, provider_account_id, credential_reference, display_name, status)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'connected')
+             ON CONFLICT(provider, provider_account_id) DO UPDATE SET credential_reference = excluded.credential_reference, display_name = excluded.display_name, status = 'connected', updated_at = CURRENT_TIMESTAMP",
+            (id, provider, provider_account_id, credential, display_name),
+        )?;
+        Ok(())
+    }
+
     pub fn save_google_account(
         &self,
         id: &str,
@@ -44,13 +71,7 @@ impl Database {
         credential: &str,
         email: &str,
     ) -> Result<(), rusqlite::Error> {
-        self.connection.execute(
-            "INSERT INTO accounts (id, provider, provider_account_id, credential_reference, display_name, status)
-             VALUES (?1, 'google_drive', ?2, ?3, ?4, 'connected')
-             ON CONFLICT(provider, provider_account_id) DO UPDATE SET credential_reference = excluded.credential_reference, display_name = excluded.display_name, status = 'connected', updated_at = CURRENT_TIMESTAMP",
-            (id, provider_id, credential, email),
-        )?;
-        Ok(())
+        self.save_account(id, "google_drive", provider_id, credential, email)
     }
 
     pub fn google_accounts(&self) -> Result<Vec<Account>, rusqlite::Error> {
@@ -76,6 +97,98 @@ impl Database {
             "DELETE FROM accounts WHERE id = ?1 AND provider = 'google_drive'",
             [id],
         )?;
+        Ok(())
+    }
+
+    pub fn delete_account(&self, id: &str) -> Result<(), rusqlite::Error> {
+        self.connection
+            .execute("DELETE FROM accounts WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>, rusqlite::Error> {
+        self.connection
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<(), rusqlite::Error> {
+        self.connection.execute(
+            "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP",
+            (key, value),
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_setting(&self, key: &str) -> Result<(), rusqlite::Error> {
+        self.connection
+            .execute("DELETE FROM app_settings WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
+    pub fn save_storage_root(&self, root: &StorageRoot) -> Result<(), rusqlite::Error> {
+        self.connection.execute(
+            "INSERT INTO storage_roots (id, name, provider, account_id, remote_root)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               provider = excluded.provider,
+               account_id = excluded.account_id,
+               remote_root = excluded.remote_root",
+            (
+                &root.id,
+                &root.name,
+                &root.provider,
+                &root.account_id,
+                root.remote_root.as_str(),
+            ),
+        )?;
+        Ok(())
+    }
+
+    pub fn storage_roots(&self) -> Result<Vec<StorageRoot>, rusqlite::Error> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, name, provider, account_id, remote_root
+             FROM storage_roots ORDER BY name",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                let id: String = row.get(0)?;
+                let name: String = row.get(1)?;
+                let provider: String = row.get(2)?;
+                let account_id: String = row.get(3)?;
+                let remote_root: String = row.get(4)?;
+                let remote_root = if remote_root.is_empty() {
+                    RemotePath::root()
+                } else {
+                    RemotePath::parse(remote_root).map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            4,
+                            rusqlite::types::Type::Text,
+                            Box::new(error),
+                        )
+                    })?
+                };
+                StorageRoot::new(id, name, provider, account_id, remote_root).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })
+            })?
+            .collect();
+        rows
+    }
+
+    pub fn delete_storage_root(&self, id: &str) -> Result<(), rusqlite::Error> {
+        self.connection
+            .execute("DELETE FROM storage_roots WHERE id = ?1", [id])?;
         Ok(())
     }
 
@@ -313,5 +426,51 @@ mod tests {
         database.interrupt_running_transfers().unwrap();
         database.clear_finished_transfers().unwrap();
         assert!(database.transfers().unwrap().is_empty());
+    }
+
+    #[test]
+    fn storage_roots_round_trip_and_cascade_with_account() {
+        let database = Database::open_in_memory().unwrap();
+        database
+            .save_google_account("account-1", "drive-1", "vault-ref", "user@example.com")
+            .unwrap();
+        let root = crate::vfs::StorageRoot::new(
+            "root-1",
+            "gdrive",
+            "google_drive",
+            "account-1",
+            dockdrive_providers::RemotePath::parse("My Drive").unwrap(),
+        )
+        .unwrap();
+        database.save_storage_root(&root).unwrap();
+        assert_eq!(database.storage_roots().unwrap(), vec![root]);
+
+        let mut renamed = database.storage_roots().unwrap().remove(0);
+        renamed.name = "drive".to_owned();
+        database.save_storage_root(&renamed).unwrap();
+        let roots = database.storage_roots().unwrap();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].name, "drive");
+
+        database.delete_google_account("account-1").unwrap();
+        assert!(database.storage_roots().unwrap().is_empty());
+    }
+
+    #[test]
+    fn app_settings_round_trip() {
+        let database = Database::open_in_memory().unwrap();
+        assert_eq!(database.get_setting("local.root_path").unwrap(), None);
+        database.set_setting("local.root_path", r"C:\data").unwrap();
+        assert_eq!(
+            database.get_setting("local.root_path").unwrap().as_deref(),
+            Some(r"C:\data")
+        );
+        database.set_setting("local.root_path", r"D:\data").unwrap();
+        assert_eq!(
+            database.get_setting("local.root_path").unwrap().as_deref(),
+            Some(r"D:\data")
+        );
+        database.delete_setting("local.root_path").unwrap();
+        assert_eq!(database.get_setting("local.root_path").unwrap(), None);
     }
 }

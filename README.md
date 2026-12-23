@@ -99,7 +99,7 @@ docs/                        Implementation notes and UI reference mockup
 - In the Tauri app, Files lists Google Drive metadata for a connected account with folder navigation, breadcrumb, search, pagination, file details, folder creation, right-click Download/Rename/Delete menu, confirmed move-to-trash, image/video preview up to 50 MB, streamed uploads from the native file picker, and streamed binary downloads to the OS Downloads folder. Browser preview retains mock file data.
 - Google Drive account connection uses explicit user action, system browser, PKCE S256, a loopback callback, token exchange, OS credential vault storage, SQLite metadata, and revocation on disconnect.
 - Refresh tokens do not enter the frontend and are not written to SQLite.
-- VFS path/identity foundation, the scoped LocalProvider, and the GoogleDriveClient StorageProvider adapter are implemented at the library boundary. Telegram, WebDAV, VFS root mapping, sync execution, encryption, Google Docs export, and range-based streaming preview remain unimplemented.
+- VFS path/identity foundation, `storage_roots` mount persistence, `VfsResolver`, the scoped LocalProvider, the GoogleDriveClient StorageProvider adapter, and the authenticated loopback WebDAV/media Range server are implemented. Settings can connect a local root, start/stop WebDAV on 127.0.0.1, show mounted roots, copy/rotate the session bearer token, and show warnings; Google accounts are mounted automatically as `gdrive-<id>` roots when credentials are available. Local file browsing in Files, Telegram, sync execution, encryption, Google Docs export, and range-based streaming preview remain unimplemented.
 
 Backend features must follow the architecture and security requirements in `AGENTS.md`.
 
