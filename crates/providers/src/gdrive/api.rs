@@ -8,6 +8,7 @@ use url::Url;
 
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const FILES_URL: &str = "https://www.googleapis.com/drive/v3/files";
+const ABOUT_URL: &str = "https://www.googleapis.com/drive/v3/about";
 const UPLOAD_URL: &str = "https://www.googleapis.com/upload/drive/v3/files";
 const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 const OCTET_STREAM: &str = "application/octet-stream";
@@ -73,6 +74,34 @@ impl GoogleDriveClient {
             total += read as u64;
         }
         Ok(total)
+    }
+
+    pub fn storage_quota(&self) -> Result<StorageQuota, GoogleDriveError> {
+        let mut url = Url::parse(ABOUT_URL).expect("Google Drive about URL is valid");
+        url.query_pairs_mut()
+            .append_pair("fields", "storageQuota(limit,usage)");
+        let response = reqwest::blocking::Client::new()
+            .get(url)
+            .bearer_auth(self.refresh_access_token()?)
+            .send()
+            .map_err(|_| GoogleDriveError::Request)?;
+        if !response.status().is_success() {
+            return Err(GoogleDriveError::Request);
+        }
+        let payload = response
+            .json::<AboutResponse>()
+            .map_err(|_| GoogleDriveError::Request)?;
+        Ok(StorageQuota {
+            limit: payload
+                .storage_quota
+                .limit
+                .and_then(|value| value.parse().ok()),
+            usage: payload
+                .storage_quota
+                .usage
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0),
+        })
     }
 
     pub fn create_folder(
@@ -268,6 +297,24 @@ pub struct FilePage {
     pub next_page_token: Option<String>,
     pub files: Vec<DriveFile>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorageQuota {
+    pub limit: Option<u64>,
+    pub usage: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AboutResponse {
+    storage_quota: StorageQuotaResponse,
+}
+
+#[derive(Deserialize)]
+struct StorageQuotaResponse {
+    limit: Option<String>,
+    usage: Option<String>,
+}
 #[derive(Deserialize)]
 struct RefreshResponse {
     access_token: String,
@@ -352,6 +399,21 @@ mod tests {
             Err(GoogleDriveError::InvalidId)
         ));
         assert!(output.is_empty());
+    }
+
+    #[test]
+    fn storage_quota_parses_limit_and_usage_strings() {
+        let response: AboutResponse = serde_json::from_str(
+            r#"{"storageQuota":{"limit":"15000000000","usage":"12400000000"}}"#,
+        )
+        .unwrap();
+        assert_eq!(response.storage_quota.limit.as_deref(), Some("15000000000"));
+        assert_eq!(response.storage_quota.usage.as_deref(), Some("12400000000"));
+
+        let unlimited: AboutResponse =
+            serde_json::from_str(r#"{"storageQuota":{"usage":"42"}}"#).unwrap();
+        assert!(unlimited.storage_quota.limit.is_none());
+        assert_eq!(unlimited.storage_quota.usage.as_deref(), Some("42"));
     }
 
     #[test]

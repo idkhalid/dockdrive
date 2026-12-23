@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -230,6 +230,81 @@ function GoogleFiles({ onOpenAccounts }: { onOpenAccounts: () => void }) {
   </PageFrame>;
 }
 
+type GoogleQuota = { limit: number | null; usage: number; remaining: number | null };
+type AccountQuota = { account: Account; quota: GoogleQuota | null; error: string };
+
+function GoogleAccountRow({ entry }: { entry: AccountQuota }) {
+  const { account, quota, error } = entry;
+  const usagePercent = quota?.limit && quota.limit > 0 ? Math.min(100, (quota.usage / quota.limit) * 100) : 0;
+  return <div className="rounded-md border border-line p-3">
+    <div className="mb-2 flex items-center justify-between gap-2"><b className="truncate text-sm">{account.email}</b><span className="flex shrink-0 items-center gap-1 text-xs text-emerald-600"><span className="h-2 w-2 rounded-full bg-emerald-500" />Connected</span></div>
+    {error ? <p className="text-xs text-red-700">{error}</p> : quota ? <>
+      <p className="text-sm font-medium">{quota.remaining !== null ? `${formatBytes(quota.remaining)} remaining` : `${formatBytes(quota.usage)} used`}</p>
+      <p className="mb-2 mt-0.5 text-xs text-slate-600">{quota.limit !== null ? `of ${formatBytes(quota.limit)} total` : "Total storage unavailable"}</p>
+      <div className="h-1.5 overflow-hidden rounded-full bg-slate-200"><div className="h-full rounded-full bg-brand" style={{ width: `${usagePercent}%` }} /></div>
+    </> : <p className="text-xs text-slate-600">Loading storage...</p>}
+  </div>;
+}
+
+function DesktopOverview({ onOpenAccounts }: { onOpenAccounts: () => void }) {
+  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [entries, setEntries] = useState<AccountQuota[]>([]);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [loaded, setLoaded] = useState(false);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError("");
+    try {
+      const list = await invoke<Account[]>("list_google_accounts");
+      setAccounts(list);
+      const results = await Promise.all(list.map(async account => {
+        try {
+          const quota = await invoke<GoogleQuota>("get_google_storage_quota", { accountId: account.id });
+          return { account, quota, error: "" };
+        } catch (reason) {
+          return { account, quota: null, error: String(reason) };
+        }
+      }));
+      setEntries(results);
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setLoading(false);
+      setLoaded(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+    const timer = window.setInterval(() => void load(), 60000);
+    const onFocus = () => void load();
+    window.addEventListener("focus", onFocus);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [load]);
+
+  return <PageFrame title="Overview" subtitle="Your storage, in one place." toolbar={<button className="icon-button" onClick={() => void load()} disabled={loading} title="Refresh"><RefreshCw size={17} className={loading ? "animate-spin" : ""} /></button>}>
+    <div className="card p-4">
+      <div className="mb-4 flex items-center justify-between gap-3">
+        <div className="flex items-center gap-3 font-semibold"><span className="flex h-6 w-6 items-center justify-center rounded-full bg-yellow-400 text-xs font-bold text-white">G</span>Google Drive</div>
+        {accounts.length > 0 && <span className="text-xs text-slate-600">{accounts.length} {accounts.length === 1 ? "account" : "accounts"}</span>}
+      </div>
+      {loading && !loaded ? <p className="text-sm text-slate-600">Loading storage...</p> : error ? <p className="rounded-md bg-red-50 p-2 text-xs text-red-700">{error}</p> : accounts.length === 0 ? <div><p className="text-sm text-slate-700">No account connected</p><button className="primary-button mt-3" onClick={onOpenAccounts}>Connect account</button></div> : <div className="grid gap-3 md:grid-cols-2">{entries.map(entry => <GoogleAccountRow key={entry.account.id} entry={entry} />)}</div>}
+    </div>
+    <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2">
+      {[["Telegram", "T", "bg-sky-500"], ["Local", "L", "bg-slate-600"]].map(([name, letter, tone]) => <div className="card p-4" key={name}><div className="mb-4 flex items-center gap-3 font-semibold"><span className={`flex h-6 w-6 items-center justify-center rounded-full ${tone} text-xs font-bold text-white`}>{letter}</span>{name}</div><p className="text-sm text-slate-600">No account connected</p></div>)}
+    </div>
+    <div className="mt-4 grid gap-3 lg:grid-cols-[1.35fr_1fr]">
+      <section className="card p-4"><h2 className="font-semibold">Recent Activity</h2><p className="mt-4 text-sm text-slate-600">No recent activity yet.</p></section>
+      <section className="card p-4"><h2 className="font-semibold">Transfer Summary</h2><p className="mt-4 text-sm text-slate-600">No transfers yet.</p></section>
+    </div>
+  </PageFrame>;
+}
+
 function PageFrame({ title, subtitle, toolbar, children }: { title: string; subtitle?: string; toolbar?: React.ReactNode; children: React.ReactNode }) { return <main className="flex min-w-0 flex-1 flex-col"><header className="flex min-h-20 items-center justify-between gap-3 border-b border-line px-5"><div><h1 className="text-2xl font-bold tracking-tight">{title}</h1>{subtitle && <p className="mt-1 text-sm text-slate-700">{subtitle}</p>}</div>{toolbar && <div className="flex flex-wrap items-center justify-end gap-2">{toolbar}</div>}</header><div className="min-w-0 p-5">{children}</div></main>; }
 
-export function App() { const [page, setPage] = useState<Page>("Overview"); return <div className="flex min-h-screen bg-white"><Sidebar page={page} setPage={setPage} />{page === "Overview" && <Overview />}{page === "Files" && (isTauri ? <GoogleFiles onOpenAccounts={() => setPage("Accounts")} /> : <Files />)}{page === "Transfers" && <Transfers />}{page === "Sync" && <Sync />}{page === "Accounts" && <Accounts />}</div>; }
+export function App() { const [page, setPage] = useState<Page>("Overview"); return <div className="flex min-h-screen bg-white"><Sidebar page={page} setPage={setPage} />{page === "Overview" && (isTauri ? <DesktopOverview onOpenAccounts={() => setPage("Accounts")} /> : <Overview />)}{page === "Files" && (isTauri ? <GoogleFiles onOpenAccounts={() => setPage("Accounts")} /> : <Files />)}{page === "Transfers" && <Transfers />}{page === "Sync" && <Sync />}{page === "Accounts" && <Accounts />}</div>; }

@@ -4,7 +4,7 @@ use dockdrive_core::{
     vault::{KeyringVault, SecretId, Vault, VaultError},
 };
 use dockdrive_providers::gdrive::{
-    api::{DriveFile, FilePage, GoogleDriveClient, GoogleDriveError},
+    api::{DriveFile, FilePage, GoogleDriveClient, GoogleDriveError, StorageQuota},
     oauth::{revoke_refresh_token, GoogleOAuthFlow},
 };
 use std::{
@@ -52,6 +52,34 @@ struct FilePageResponse {
 struct DownloadResponse {
     file_name: String,
     size: u64,
+}
+
+#[derive(serde::Serialize)]
+struct StorageQuotaResponse {
+    limit: Option<u64>,
+    usage: u64,
+    remaining: Option<u64>,
+}
+
+#[tauri::command]
+async fn get_google_storage_quota(
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<StorageQuotaResponse, String> {
+    let client = google_client(&state, &account_id)?;
+    let quota = tauri::async_runtime::spawn_blocking(move || client.storage_quota())
+        .await
+        .map_err(|_| "Google Drive storage info failed".to_owned())?
+        .map_err(|_| "Google Drive storage info failed".to_owned())?;
+    Ok(storage_quota_response(quota))
+}
+
+fn storage_quota_response(quota: StorageQuota) -> StorageQuotaResponse {
+    StorageQuotaResponse {
+        limit: quota.limit,
+        usage: quota.usage,
+        remaining: quota.limit.map(|limit| limit.saturating_sub(quota.usage)),
+    }
 }
 
 fn google_refresh_token(state: &AppState, account_id: &str) -> Result<String, String> {
@@ -359,6 +387,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             list_google_accounts,
+            get_google_storage_quota,
             list_google_folder,
             create_google_folder,
             upload_google_file,
