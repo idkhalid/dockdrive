@@ -10,13 +10,14 @@ const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const FILES_URL: &str = "https://www.googleapis.com/drive/v3/files";
 const ABOUT_URL: &str = "https://www.googleapis.com/drive/v3/about";
 const UPLOAD_URL: &str = "https://www.googleapis.com/upload/drive/v3/files";
-const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
+pub(crate) const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 const OCTET_STREAM: &str = "application/octet-stream";
 
+#[derive(Clone)]
 pub struct GoogleDriveClient {
-    client_id: String,
-    client_secret: Option<String>,
-    refresh_token: String,
+    pub(crate) client_id: String,
+    pub(crate) client_secret: Option<String>,
+    pub(crate) refresh_token: String,
 }
 
 impl GoogleDriveClient {
@@ -295,7 +296,7 @@ impl GoogleDriveClient {
         Ok(())
     }
 
-    fn refresh_access_token(&self) -> Result<String, GoogleDriveError> {
+    pub(crate) fn refresh_access_token(&self) -> Result<String, GoogleDriveError> {
         let mut form = vec![
             ("client_id", self.client_id.as_str()),
             ("refresh_token", self.refresh_token.as_str()),
