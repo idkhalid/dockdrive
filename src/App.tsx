@@ -426,13 +426,14 @@ function GoogleAccountRow({ entry }: { entry: AccountQuota }) {
   </div>;
 }
 
-type TransferRecord = { id: string; name: string; direction: "upload" | "download"; provider: string; status: "running" | "completed" | "error"; transferred: number; total: number | null; speed_bps: number | null; error: string | null };
+type TransferRecord = { id: string; name: string; direction: "upload" | "download"; provider: string; status: "running" | "completed" | "error" | "interrupted"; transferred: number; total: number | null; speed_bps: number | null; error: string | null };
 
 function DesktopTransfers() {
   const [records, setRecords] = useState<TransferRecord[]>([]);
   const [tab, setTab] = useState<"all" | "upload" | "download">("all");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
+  const [retryingId, setRetryingId] = useState("");
 
   const load = useCallback(async () => {
     setError("");
@@ -468,6 +469,19 @@ function DesktopTransfers() {
     }
   };
 
+  const retry = async (id: string) => {
+    setRetryingId(id);
+    setError("");
+    try {
+      await invoke("retry_transfer", { transferId: id });
+      await load();
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setRetryingId("");
+    }
+  };
+
   const filtered = records.filter(record => tab === "all" || record.direction === tab);
   const running = records.filter(record => record.status === "running").length;
   const hasFinished = records.some(record => record.status !== "running");
@@ -480,16 +494,16 @@ function DesktopTransfers() {
     {loading ? <div className="card p-8 text-center text-sm text-slate-600">Loading transfers...</div> : filtered.length === 0 ? <div className="card p-8 text-center text-sm text-slate-600">No transfers yet.</div> : <div className="overflow-auto"><table className="w-full min-w-[760px] text-sm"><thead><tr className="table-head"><th className="p-3">Name</th><th className="p-3">Direction</th><th className="p-3">Provider</th><th className="p-3">Progress</th><th className="p-3">Size</th><th className="p-3">Speed</th><th className="p-3">Status</th></tr></thead><tbody>{filtered.map(record => {
       const percent = record.total && record.total > 0 ? Math.min(100, Math.floor((record.transferred / record.total) * 100)) : null;
       return <tr className="table-row" key={record.id}>
-        <td className="p-3"><span className="flex items-center gap-2"><span className={`flex h-7 w-7 items-center justify-center rounded-md ${record.direction === "upload" ? "bg-blue-50 text-blue-600" : "bg-emerald-50 text-emerald-600"}`}>{record.direction === "upload" ? <ArrowUp size={16} /> : <ArrowDown size={16} />}</span><span className="min-w-0"><span className="block truncate font-medium">{record.name}</span>{record.error && <span className="block text-xs text-red-600">{record.error}</span>}</span></span></td>
+        <td className="p-3"><span className="flex items-center gap-2"><span className={`flex h-7 w-7 items-center justify-center rounded-md ${record.direction === "upload" ? "bg-blue-50 text-blue-600" : "bg-emerald-50 text-emerald-600"}`}>{record.direction === "upload" ? <ArrowUp size={16} /> : <ArrowDown size={16} />}</span><span className="min-w-0"><span className="block truncate font-medium">{record.name}</span>{record.error && <span className={`block text-xs ${record.status === "interrupted" ? "text-amber-700" : "text-red-600"}`}>{record.error}</span>}</span></span></td>
         <td className="p-3 text-xs">{record.direction === "upload" ? "Upload" : "Download"}</td>
         <td className="p-3 text-xs">{record.provider}</td>
         <td className="p-3"><span className="flex items-center gap-2"><span className="h-1.5 w-16 overflow-hidden rounded bg-slate-200"><span className={`block h-full rounded ${record.status === "completed" ? "bg-emerald-500" : record.status === "error" ? "bg-red-500" : "bg-blue-500"} ${record.status === "running" && percent === null ? "animate-pulse" : ""}`} style={{ width: percent !== null ? `${percent}%` : "100%" }} /></span><small>{percent !== null ? `${percent}%` : record.status === "running" ? "..." : "-"}</small></span></td>
         <td className="p-3 text-xs">{record.total ? formatBytes(record.total) : record.transferred > 0 ? formatBytes(record.transferred) : "-"}</td>
         <td className="p-3 text-xs">{record.status === "running" && record.speed_bps ? `${formatBytes(record.speed_bps)}/s` : "-"}</td>
-        <td className="p-3 text-xs"><span className={`rounded px-1.5 py-0.5 text-xs ${record.status === "completed" ? "bg-emerald-100 text-emerald-700" : record.status === "error" ? "bg-red-100 text-red-700" : "bg-blue-100 text-blue-700"}`}>{record.status === "completed" ? "Completed" : record.status === "error" ? "Error" : "Running"}</span></td>
+        <td className="p-3 text-xs"><span className={`rounded px-1.5 py-0.5 text-xs ${record.status === "completed" ? "bg-emerald-100 text-emerald-700" : record.status === "error" ? "bg-red-100 text-red-700" : record.status === "interrupted" ? "bg-amber-100 text-amber-700" : "bg-blue-100 text-blue-700"}`}>{record.status === "completed" ? "Completed" : record.status === "error" ? "Error" : record.status === "interrupted" ? "Interrupted" : "Running"}</span>{record.status === "error" || record.status === "interrupted" ? <button className="ml-2 rounded border border-line px-2 py-0.5 text-xs hover:bg-slate-50 disabled:opacity-50" disabled={retryingId === record.id} onClick={() => void retry(record.id)}>{retryingId === record.id ? "Retrying..." : "Retry"}</button> : null}</td>
       </tr>;
     })}</tbody></table></div>}
-    <div className="mt-4 flex flex-wrap justify-between gap-2 border-t border-line pt-4 text-xs text-slate-600"><span className="flex gap-2"><HardDrive size={16} />Queue: {records.length} items • {running} active</span><span>History is kept for this app session</span></div>
+    <div className="mt-4 flex flex-wrap justify-between gap-2 border-t border-line pt-4 text-xs text-slate-600"><span className="flex gap-2"><HardDrive size={16} />Queue: {records.length} items • {running} active</span><span>History persisted locally; retry restarts the transfer</span></div>
   </PageFrame>;
 }
 

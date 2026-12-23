@@ -26,7 +26,7 @@
 ## IPC and UI
 
 - `list_google_folder`, `create_google_folder`, `rename_google_file`, `trash_google_file`, `upload_google_file`, `download_google_file`, `preview_google_file`, `get_google_storage_quota`, `list_transfers`, and `clear_finished_transfers` expose narrow commands to the desktop frontend.
-- Desktop Transfers lists real upload/download records with progress, speed, status, direction filters, and clear completed; history is in-memory for the current app session.
+- Desktop Transfers lists upload/download records persisted in SQLite with progress, speed, status, direction filters, clear completed, and retry for failed/interrupted transfers. Running records become interrupted on next startup; retry restarts the transfer from the beginning, not from a checkpoint.
 - Desktop Overview shows live remaining and total storage for every connected Google account, refreshes on focus, every 60 seconds, or manually; without a connected account it shows "No account connected".
 - Files in the Tauri app shows the connected Google Drive root, account selector, folder navigation with breadcrumb, search, pagination, metadata details, folder creation, upload, and binary file download.
 - Folder and file identifiers from the frontend are validated before use in Drive requests.
@@ -35,4 +35,4 @@
 
 ## Scope
 
-Google Docs/Sheets/Slides export and range-based streaming preview are not implemented. Preview currently loads files up to 50 MB into bounded memory and uses a Blob URL.
+Google Docs/Sheets/Slides export and range-based streaming preview are not implemented. Preview currently loads files up to 50 MB into bounded memory and uses a Blob URL. Transfer pause/resume, checkpoints, and integrity verification are not implemented.

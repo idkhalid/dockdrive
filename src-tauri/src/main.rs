@@ -1,5 +1,5 @@
 use dockdrive_core::{
-    db::{Account, Database},
+    db::{Account, Database, TransferRow},
     transfer::{save_download, TransferError},
     vault::{KeyringVault, SecretId, Vault, VaultError},
 };
@@ -71,25 +71,52 @@ struct TransferProgressEvent {
     error: Option<String>,
 }
 
-fn transfer_start(
-    transfers: &Arc<Mutex<Vec<TransferProgressEvent>>>,
-    app: &AppHandle,
-    id: &str,
-    name: &str,
+struct TransferStart<'a> {
+    id: &'a str,
+    name: &'a str,
     direction: &'static str,
     total: Option<u64>,
+    account_id: &'a str,
+    parent_id: Option<String>,
+    file_id: Option<String>,
+    local_path: Option<String>,
+}
+
+fn transfer_start(
+    transfers: &Arc<Mutex<Vec<TransferProgressEvent>>>,
+    database: &Arc<Mutex<Database>>,
+    app: &AppHandle,
+    init: TransferStart<'_>,
 ) {
     let event = TransferProgressEvent {
-        id: id.to_owned(),
-        name: name.to_owned(),
-        direction,
+        id: init.id.to_owned(),
+        name: init.name.to_owned(),
+        direction: init.direction,
         provider: "Google Drive",
         status: "running",
         transferred: 0,
-        total,
+        total: init.total,
         speed_bps: None,
         error: None,
     };
+    let row = TransferRow {
+        id: init.id.to_owned(),
+        account_id: init.account_id.to_owned(),
+        parent_id: init.parent_id,
+        direction: init.direction.to_owned(),
+        provider: "Google Drive".to_owned(),
+        name: init.name.to_owned(),
+        status: "running".to_owned(),
+        transferred: 0,
+        total: init.total,
+        speed_bps: None,
+        error: None,
+        file_id: init.file_id,
+        local_path: init.local_path,
+    };
+    if let Ok(database) = database.lock() {
+        let _ = database.insert_transfer(&row);
+    }
     if let Ok(mut list) = transfers.lock() {
         list.insert(0, event.clone());
         if list.len() > 100 {
@@ -101,6 +128,7 @@ fn transfer_start(
 
 fn transfer_update(
     transfers: &Arc<Mutex<Vec<TransferProgressEvent>>>,
+    database: &Arc<Mutex<Database>>,
     app: &AppHandle,
     id: &str,
     transferred: u64,
@@ -115,12 +143,23 @@ fn transfer_update(
         Some(record.clone())
     });
     if let Some(event) = event {
+        if let Ok(database) = database.lock() {
+            let _ = database.update_transfer_progress(
+                id,
+                event.transferred,
+                event.total,
+                event.speed_bps,
+                "running",
+                None,
+            );
+        }
         let _ = app.emit("transfer-progress", event);
     }
 }
 
 fn transfer_finish(
     transfers: &Arc<Mutex<Vec<TransferProgressEvent>>>,
+    database: &Arc<Mutex<Database>>,
     app: &AppHandle,
     id: &str,
     status: &'static str,
@@ -137,7 +176,39 @@ fn transfer_finish(
         Some(record.clone())
     });
     if let Some(event) = event {
+        if let Ok(database) = database.lock() {
+            let _ = database.update_transfer_progress(
+                id,
+                event.transferred,
+                event.total,
+                None,
+                status,
+                event.error.as_deref(),
+            );
+        }
         let _ = app.emit("transfer-progress", event);
+    }
+}
+
+fn transfer_event_from_row(row: &TransferRow) -> TransferProgressEvent {
+    TransferProgressEvent {
+        id: row.id.clone(),
+        name: row.name.clone(),
+        direction: match row.direction.as_str() {
+            "upload" => "upload",
+            _ => "download",
+        },
+        provider: "Google Drive",
+        status: match row.status.as_str() {
+            "completed" => "completed",
+            "error" => "error",
+            "interrupted" => "interrupted",
+            _ => "running",
+        },
+        transferred: row.transferred,
+        total: row.total,
+        speed_bps: row.speed_bps,
+        error: row.error.clone(),
     }
 }
 
@@ -287,7 +358,6 @@ async fn upload_google_file(
     account_id: String,
     parent_id: Option<String>,
 ) -> Result<Option<DriveFileResponse>, String> {
-    let client = google_client(&state, &account_id)?;
     let picker_app = app.clone();
     let picked = tauri::async_runtime::spawn_blocking(move || {
         picker_app.dialog().file().blocking_pick_file()
@@ -300,29 +370,52 @@ async fn upload_google_file(
     let path = file_path
         .into_path()
         .map_err(|_| "Selected file path is invalid".to_owned())?;
-    let metadata = fs::metadata(&path).map_err(|_| "Selected file could not be read".to_owned())?;
-    if !metadata.is_file() {
-        return Err("Selected item is not a file".to_owned());
-    }
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| "Selected file name is invalid".to_owned())?
         .to_owned();
+    let file = run_upload(app, &state, account_id, parent_id, path, file_name).await?;
+    Ok(Some(file))
+}
+
+async fn run_upload(
+    app: AppHandle,
+    state: &AppState,
+    account_id: String,
+    parent_id: Option<String>,
+    path: std::path::PathBuf,
+    file_name: String,
+) -> Result<DriveFileResponse, String> {
+    let metadata = fs::metadata(&path).map_err(|_| "Selected file could not be read".to_owned())?;
+    if !metadata.is_file() {
+        return Err("Selected item is not a file".to_owned());
+    }
     let size = metadata.len();
+    let client = google_client(state, &account_id)?;
     let progress_id = Uuid::new_v4().to_string();
     let progress_name = file_name.clone();
     let transfers = Arc::clone(&state.transfers);
+    let database = Arc::clone(&state.database);
+    let local_path = path.to_string_lossy().to_string();
     transfer_start(
         &transfers,
+        &database,
         &app,
-        &progress_id,
-        &progress_name,
-        "upload",
-        Some(size),
+        TransferStart {
+            id: &progress_id,
+            name: &progress_name,
+            direction: "upload",
+            total: Some(size),
+            account_id: &account_id,
+            parent_id: parent_id.clone(),
+            file_id: None,
+            local_path: Some(local_path),
+        },
     );
     let progress_app = app.clone();
     let progress_transfers = Arc::clone(&transfers);
+    let progress_database = Arc::clone(&database);
     let event_id = progress_id.clone();
     let progress_started = Instant::now();
     let mut last_percent = u64::MAX;
@@ -339,6 +432,7 @@ async fn upload_google_file(
             let speed = (elapsed > 0.0).then(|| (transferred as f64 / elapsed) as u64);
             transfer_update(
                 &progress_transfers,
+                &progress_database,
                 &progress_app,
                 &event_id,
                 transferred,
@@ -362,12 +456,13 @@ async fn upload_google_file(
     });
     match result {
         Ok(file) => {
-            transfer_finish(&transfers, &app, &progress_id, "completed", None);
-            Ok(Some(drive_file_response(file)))
+            transfer_finish(&transfers, &database, &app, &progress_id, "completed", None);
+            Ok(drive_file_response(file))
         }
         Err(message) => {
             transfer_finish(
                 &transfers,
+                &database,
                 &app,
                 &progress_id,
                 "error",
@@ -423,7 +518,18 @@ async fn download_google_file(
     file_name: String,
     size: Option<u64>,
 ) -> Result<DownloadResponse, String> {
-    let client = google_client(&state, &account_id)?;
+    run_download(app, &state, account_id, file_id, file_name, size).await
+}
+
+async fn run_download(
+    app: AppHandle,
+    state: &AppState,
+    account_id: String,
+    file_id: String,
+    file_name: String,
+    size: Option<u64>,
+) -> Result<DownloadResponse, String> {
+    let client = google_client(state, &account_id)?;
     let directory = app
         .path()
         .download_dir()
@@ -431,16 +537,25 @@ async fn download_google_file(
     let progress_id = Uuid::new_v4().to_string();
     let progress_name = file_name.clone();
     let transfers = Arc::clone(&state.transfers);
+    let database = Arc::clone(&state.database);
     transfer_start(
         &transfers,
+        &database,
         &app,
-        &progress_id,
-        &progress_name,
-        "download",
-        size,
+        TransferStart {
+            id: &progress_id,
+            name: &progress_name,
+            direction: "download",
+            total: size,
+            account_id: &account_id,
+            parent_id: None,
+            file_id: Some(file_id.clone()),
+            local_path: None,
+        },
     );
     let progress_app = app.clone();
     let progress_transfers = Arc::clone(&transfers);
+    let progress_database = Arc::clone(&database);
     let event_id = progress_id.clone();
     let progress_started = Instant::now();
     let mut last_percent = u64::MAX;
@@ -458,6 +573,7 @@ async fn download_google_file(
             let speed = (elapsed > 0.0).then(|| (transferred as f64 / elapsed) as u64);
             transfer_update(
                 &progress_transfers,
+                &progress_database,
                 &progress_app,
                 &event_id,
                 transferred,
@@ -481,7 +597,7 @@ async fn download_google_file(
     });
     match result {
         Ok(saved) => {
-            transfer_finish(&transfers, &app, &progress_id, "completed", None);
+            transfer_finish(&transfers, &database, &app, &progress_id, "completed", None);
             Ok(DownloadResponse {
                 file_name: saved.file_name,
                 size: saved.size,
@@ -490,6 +606,7 @@ async fn download_google_file(
         Err(message) => {
             transfer_finish(
                 &transfers,
+                &database,
                 &app,
                 &progress_id,
                 "error",
@@ -498,6 +615,51 @@ async fn download_google_file(
             Err(message)
         }
     }
+}
+
+#[tauri::command]
+async fn retry_transfer(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    transfer_id: String,
+) -> Result<(), String> {
+    let row = state
+        .database
+        .lock()
+        .map_err(|_| "Account database is unavailable".to_owned())?
+        .find_transfer(&transfer_id)
+        .map_err(|_| "Account database is unavailable".to_owned())?
+        .ok_or_else(|| "Transfer was not found".to_owned())?;
+    if row.status == "running" {
+        return Err("Transfer is already running".to_owned());
+    }
+    if row.status == "completed" {
+        return Err("Completed transfers cannot be retried".to_owned());
+    }
+    match row.direction.as_str() {
+        "download" => {
+            let file_id = row
+                .file_id
+                .ok_or_else(|| "Transfer metadata is incomplete".to_owned())?;
+            let _ = run_download(app, &state, row.account_id, file_id, row.name, row.total).await?;
+        }
+        "upload" => {
+            let local_path = row
+                .local_path
+                .ok_or_else(|| "Transfer metadata is incomplete".to_owned())?;
+            let _ = run_upload(
+                app,
+                &state,
+                row.account_id,
+                row.parent_id,
+                std::path::PathBuf::from(local_path),
+                row.name,
+            )
+            .await?;
+        }
+        _ => return Err("Unsupported transfer direction".to_owned()),
+    }
+    Ok(())
 }
 
 fn file_page_response(page: FilePage) -> FilePageResponse {
@@ -528,6 +690,12 @@ fn list_transfers(state: State<'_, AppState>) -> Result<Vec<TransferProgressEven
 
 #[tauri::command]
 fn clear_finished_transfers(state: State<'_, AppState>) -> Result<(), String> {
+    state
+        .database
+        .lock()
+        .map_err(|_| "Account database is unavailable".to_owned())?
+        .clear_finished_transfers()
+        .map_err(|_| "Transfer history could not be cleared".to_owned())?;
     let mut list = state
         .transfers
         .lock()
@@ -667,9 +835,15 @@ fn main() {
             let data_dir = app.path().app_data_dir()?;
             fs::create_dir_all(&data_dir)?;
             let database = Database::open(&data_dir.join("dockdrive.sqlite3"))?;
+            database.interrupt_running_transfers()?;
+            let initial_transfers = database
+                .transfers()?
+                .iter()
+                .map(transfer_event_from_row)
+                .collect();
             app.manage(AppState {
                 database: Arc::new(Mutex::new(database)),
-                transfers: Arc::new(Mutex::new(Vec::new())),
+                transfers: Arc::new(Mutex::new(initial_transfers)),
             });
             Ok(())
         })
@@ -685,6 +859,7 @@ fn main() {
             upload_google_file,
             download_google_file,
             preview_google_file,
+            retry_transfer,
             connect_google_drive,
             disconnect_google_drive
         ])

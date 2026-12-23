@@ -19,7 +19,7 @@ The `tauri` npm script loads `.env` automatically. `.env` is gitignored; `.env.e
 
 Alternatively, set the same variables in PowerShell before running `npm run tauri dev`.
 
-Use a Google OAuth **Desktop app** client. The client secret is read only at runtime, never embedded in the frontend, logged, or stored in SQLite. Google requires it for this configured client.
+Use a Google OAuth **Desktop app** client. The client secret is read only at runtime, never embedded in the frontend, logged, or stored in SQLite. Google requires the secret issued with this Desktop client; if it is missing, DockDrive reports that `DOCKDRIVE_GOOGLE_CLIENT_SECRET` must be configured. Client ID and secret must come from the same downloaded OAuth JSON.
 
 ## Scopes
 

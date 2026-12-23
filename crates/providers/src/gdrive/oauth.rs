@@ -263,7 +263,10 @@ impl GoogleOAuthTransaction {
                 &self.redirect_url,
                 &self.scopes,
             );
-            return Err(OAuthError::TokenExchangeRejected);
+            return Err(classify_token_exchange_error(
+                error.error.as_deref(),
+                error.error_description.as_deref(),
+            ));
         }
         let token = serde_json::from_str::<GoogleTokenResponse>(&response_body)
             .map_err(|_| OAuthError::TokenExchange)?;
@@ -379,6 +382,18 @@ fn token_request_form<'a>(
     form
 }
 
+fn classify_token_exchange_error(error: Option<&str>, description: Option<&str>) -> OAuthError {
+    if error == Some("invalid_request")
+        && description
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .contains("client_secret is missing")
+    {
+        return OAuthError::ClientSecretMissing;
+    }
+    OAuthError::TokenExchangeRejected
+}
+
 fn log_token_exchange_diagnostic(
     status: u16,
     error: Option<&str>,
@@ -431,6 +446,8 @@ pub enum OAuthError {
     AuthorizationCodeRejected,
     #[error("Google rejected the OAuth client or requested scopes")]
     TokenExchangeRejected,
+    #[error("Google OAuth client requires DOCKDRIVE_GOOGLE_CLIENT_SECRET to be configured")]
+    ClientSecretMissing,
     #[error("Google did not return a refresh token")]
     MissingRefreshToken,
     #[error("Google account profile could not be retrieved")]
@@ -498,6 +515,21 @@ mod tests {
             GoogleOAuthFlow::with_scopes(CLIENT_ID, None, Vec::new()),
             Err(OAuthError::InvalidScope)
         ));
+    }
+
+    #[test]
+    fn missing_client_secret_error_is_mapped_explicitly() {
+        assert_eq!(
+            super::classify_token_exchange_error(
+                Some("invalid_request"),
+                Some("client_secret is missing."),
+            ),
+            OAuthError::ClientSecretMissing
+        );
+        assert_eq!(
+            super::classify_token_exchange_error(Some("invalid_client"), Some("bad client")),
+            OAuthError::TokenExchangeRejected
+        );
     }
 
     #[test]
