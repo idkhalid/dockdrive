@@ -26,7 +26,9 @@
 ## IPC and UI
 
 - `list_google_folder`, `create_google_folder`, `rename_google_file`, `trash_google_file`, `upload_google_file`, `download_google_file`, `preview_google_file`, `get_google_storage_quota`, `list_transfers`, and `clear_finished_transfers` expose narrow commands to the desktop frontend.
-- Desktop Transfers lists upload/download records persisted in SQLite with progress, speed, status, direction filters, clear completed, and retry for failed/interrupted transfers. Running records become interrupted on next startup; retry restarts the transfer from the beginning, not from a checkpoint.
+- Desktop Transfers lists upload/download records persisted in SQLite with progress, speed, status, direction filters, clear completed, and retry for failed/interrupted transfers. Running/paused records become interrupted on next startup; retry reuses the same record ID and restarts the transfer from the beginning, so the old interrupted/error row is replaced instead of duplicated.
+- Active transfers support in-session Pause, Resume, and Cancel. Upload pause/cancel gates reads from the local file; download pause/cancel gates the chunk loop. Progress offsets are persisted in SQLite.
+- Downloads verify received byte count against Content-Length; uploads verify Google's returned size against the local file size. Mismatches fail with an integrity error.
 - Desktop Overview shows live remaining and total storage for every connected Google account, refreshes on focus, every 60 seconds, or manually; without a connected account it shows "No account connected".
 - Files in the Tauri app shows the connected Google Drive root, account selector, folder navigation with breadcrumb, search, pagination, metadata details, folder creation, upload, and binary file download.
 - Folder and file identifiers from the frontend are validated before use in Drive requests.
@@ -35,4 +37,4 @@
 
 ## Scope
 
-Google Docs/Sheets/Slides export and range-based streaming preview are not implemented. Preview currently loads files up to 50 MB into bounded memory and uses a Blob URL. Transfer pause/resume, checkpoints, and integrity verification are not implemented.
+Google Docs/Sheets/Slides export and range-based streaming preview are not implemented. Preview currently loads files up to 50 MB into bounded memory and uses a Blob URL. Cross-restart resume from a byte checkpoint (HTTP Range/resumable session reuse), checksum verification beyond size checks, and persistent upload resumable-session URIs are not implemented.

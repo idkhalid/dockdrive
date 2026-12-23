@@ -154,15 +154,17 @@ impl Database {
 
     pub fn interrupt_running_transfers(&self) -> Result<(), rusqlite::Error> {
         self.connection.execute(
-            "UPDATE transfers SET status = 'interrupted', speed_bps = NULL, error = COALESCE(error, 'Interrupted by app exit'), updated_at = CURRENT_TIMESTAMP WHERE status = 'running'",
+            "UPDATE transfers SET status = 'interrupted', speed_bps = NULL, error = COALESCE(error, 'Interrupted by app exit'), updated_at = CURRENT_TIMESTAMP WHERE status IN ('running', 'paused')",
             [],
         )?;
         Ok(())
     }
 
     pub fn clear_finished_transfers(&self) -> Result<(), rusqlite::Error> {
-        self.connection
-            .execute("DELETE FROM transfers WHERE status != 'running'", [])?;
+        self.connection.execute(
+            "DELETE FROM transfers WHERE status NOT IN ('running', 'paused')",
+            [],
+        )?;
         Ok(())
     }
 
@@ -298,6 +300,17 @@ mod tests {
         assert_eq!(interrupted.status, "interrupted");
         assert!(interrupted.error.is_some());
 
+        let mut retry = interrupted.clone();
+        retry.status = "running".to_owned();
+        retry.transferred = 0;
+        retry.error = None;
+        database.insert_transfer(&retry).unwrap();
+        let retried = database.transfers().unwrap();
+        assert_eq!(retried.len(), 1);
+        assert_eq!(retried[0].status, "running");
+        assert_eq!(retried[0].transferred, 0);
+
+        database.interrupt_running_transfers().unwrap();
         database.clear_finished_transfers().unwrap();
         assert!(database.transfers().unwrap().is_empty());
     }

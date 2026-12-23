@@ -8,8 +8,9 @@ use dockdrive_providers::gdrive::{
     oauth::{revoke_refresh_token, GoogleOAuthFlow},
 };
 use std::{
+    collections::HashMap,
     env, fs,
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -19,9 +20,75 @@ use uuid::Uuid;
 
 const MAX_PREVIEW_BYTES: u64 = 50 * 1024 * 1024;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GateState {
+    Running,
+    Paused,
+    Cancelled,
+}
+
+struct TransferGate {
+    state: Mutex<GateState>,
+    condvar: Condvar,
+}
+
+impl TransferGate {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(GateState::Running),
+            condvar: Condvar::new(),
+        }
+    }
+
+    fn wait(&self) -> Result<(), ()> {
+        let mut state = self.state.lock().map_err(|_| ())?;
+        loop {
+            match *state {
+                GateState::Running => return Ok(()),
+                GateState::Cancelled => return Err(()),
+                GateState::Paused => {
+                    state = self.condvar.wait(state).map_err(|_| ())?;
+                }
+            }
+        }
+    }
+
+    fn pause(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            if *state == GateState::Running {
+                *state = GateState::Paused;
+            }
+        }
+    }
+
+    fn resume(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            if *state == GateState::Paused {
+                *state = GateState::Running;
+                self.condvar.notify_all();
+            }
+        }
+    }
+
+    fn cancel(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            *state = GateState::Cancelled;
+            self.condvar.notify_all();
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.state
+            .lock()
+            .map(|state| *state == GateState::Cancelled)
+            .unwrap_or(false)
+    }
+}
+
 struct AppState {
     database: Arc<Mutex<Database>>,
     transfers: Arc<Mutex<Vec<TransferProgressEvent>>>,
+    controls: Arc<Mutex<HashMap<String, Arc<TransferGate>>>>,
 }
 
 #[derive(serde::Serialize)]
@@ -118,6 +185,7 @@ fn transfer_start(
         let _ = database.insert_transfer(&row);
     }
     if let Ok(mut list) = transfers.lock() {
+        list.retain(|record| record.id != init.id);
         list.insert(0, event.clone());
         if list.len() > 100 {
             list.truncate(100);
@@ -190,6 +258,51 @@ fn transfer_finish(
     }
 }
 
+fn set_transfer_status(
+    state: &AppState,
+    app: &AppHandle,
+    id: &str,
+    status: &'static str,
+    error: Option<&str>,
+) -> Result<(), String> {
+    let event = {
+        let mut list = state
+            .transfers
+            .lock()
+            .map_err(|_| "Transfer list is unavailable".to_owned())?;
+        let record = list
+            .iter_mut()
+            .find(|record| record.id == id)
+            .ok_or_else(|| "Transfer was not found".to_owned())?;
+        record.status = status;
+        if status != "running" {
+            record.speed_bps = None;
+        }
+        if error.is_some() {
+            record.error = error.map(str::to_owned);
+        }
+        record.clone()
+    };
+    if let Ok(database) = state.database.lock() {
+        let _ = database.update_transfer_progress(
+            id,
+            event.transferred,
+            event.total,
+            event.speed_bps,
+            status,
+            event.error.as_deref(),
+        );
+    }
+    let _ = app.emit("transfer-progress", event);
+    Ok(())
+}
+
+fn remove_gate(state: &AppState, id: &str) {
+    if let Ok(mut controls) = state.controls.lock() {
+        controls.remove(id);
+    }
+}
+
 fn transfer_event_from_row(row: &TransferRow) -> TransferProgressEvent {
     TransferProgressEvent {
         id: row.id.clone(),
@@ -203,6 +316,8 @@ fn transfer_event_from_row(row: &TransferRow) -> TransferProgressEvent {
             "completed" => "completed",
             "error" => "error",
             "interrupted" => "interrupted",
+            "paused" => "paused",
+            "cancelled" => "cancelled",
             _ => "running",
         },
         transferred: row.transferred,
@@ -375,7 +490,7 @@ async fn upload_google_file(
         .and_then(|name| name.to_str())
         .ok_or_else(|| "Selected file name is invalid".to_owned())?
         .to_owned();
-    let file = run_upload(app, &state, account_id, parent_id, path, file_name).await?;
+    let file = run_upload(app, &state, account_id, parent_id, path, file_name, None).await?;
     Ok(Some(file))
 }
 
@@ -386,6 +501,7 @@ async fn run_upload(
     parent_id: Option<String>,
     path: std::path::PathBuf,
     file_name: String,
+    transfer_id: Option<String>,
 ) -> Result<DriveFileResponse, String> {
     let metadata = fs::metadata(&path).map_err(|_| "Selected file could not be read".to_owned())?;
     if !metadata.is_file() {
@@ -393,10 +509,14 @@ async fn run_upload(
     }
     let size = metadata.len();
     let client = google_client(state, &account_id)?;
-    let progress_id = Uuid::new_v4().to_string();
+    let progress_id = transfer_id.unwrap_or_else(|| Uuid::new_v4().to_string());
     let progress_name = file_name.clone();
     let transfers = Arc::clone(&state.transfers);
     let database = Arc::clone(&state.database);
+    let gate = Arc::new(TransferGate::new());
+    if let Ok(mut controls) = state.controls.lock() {
+        controls.insert(progress_id.clone(), Arc::clone(&gate));
+    }
     let local_path = path.to_string_lossy().to_string();
     transfer_start(
         &transfers,
@@ -441,8 +561,17 @@ async fn run_upload(
             );
         }
     };
+    let control_gate = Arc::clone(&gate);
+    let before_read = move || control_gate.wait();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        client.upload_file(parent_id.as_deref(), &path, &file_name, size, on_progress)
+        client.upload_file(
+            parent_id.as_deref(),
+            &path,
+            &file_name,
+            size,
+            on_progress,
+            before_read,
+        )
     })
     .await
     .map_err(|_| "Google Drive upload failed".to_owned())
@@ -451,24 +580,34 @@ async fn run_upload(
             GoogleDriveError::InvalidName => "File name is invalid".to_owned(),
             GoogleDriveError::InvalidId => "Upload folder is invalid".to_owned(),
             GoogleDriveError::UploadSession => "Google Drive upload session failed".to_owned(),
+            GoogleDriveError::Cancelled => "Transfer cancelled".to_owned(),
+            GoogleDriveError::Integrity => "Transfer integrity check failed".to_owned(),
             _ => "Google Drive upload failed".to_owned(),
         })
     });
     match result {
         Ok(file) => {
+            remove_gate(state, &progress_id);
             transfer_finish(&transfers, &database, &app, &progress_id, "completed", None);
             Ok(drive_file_response(file))
         }
         Err(message) => {
+            let cancelled = gate.is_cancelled();
+            let (status, error) = if cancelled {
+                ("cancelled", "Transfer cancelled".to_owned())
+            } else {
+                ("error", message)
+            };
+            remove_gate(state, &progress_id);
             transfer_finish(
                 &transfers,
                 &database,
                 &app,
                 &progress_id,
-                "error",
-                Some(message.clone()),
+                status,
+                Some(error.clone()),
             );
-            Err(message)
+            Err(error)
         }
     }
 }
@@ -518,7 +657,7 @@ async fn download_google_file(
     file_name: String,
     size: Option<u64>,
 ) -> Result<DownloadResponse, String> {
-    run_download(app, &state, account_id, file_id, file_name, size).await
+    run_download(app, &state, account_id, file_id, file_name, size, None).await
 }
 
 async fn run_download(
@@ -528,16 +667,21 @@ async fn run_download(
     file_id: String,
     file_name: String,
     size: Option<u64>,
+    transfer_id: Option<String>,
 ) -> Result<DownloadResponse, String> {
     let client = google_client(state, &account_id)?;
     let directory = app
         .path()
         .download_dir()
         .map_err(|_| "Downloads folder is unavailable".to_owned())?;
-    let progress_id = Uuid::new_v4().to_string();
+    let progress_id = transfer_id.unwrap_or_else(|| Uuid::new_v4().to_string());
     let progress_name = file_name.clone();
     let transfers = Arc::clone(&state.transfers);
     let database = Arc::clone(&state.database);
+    let gate = Arc::new(TransferGate::new());
+    if let Ok(mut controls) = state.controls.lock() {
+        controls.insert(progress_id.clone(), Arc::clone(&gate));
+    }
     transfer_start(
         &transfers,
         &database,
@@ -582,9 +726,11 @@ async fn run_download(
             );
         }
     };
+    let control_gate = Arc::clone(&gate);
+    let control = move || control_gate.wait().map_err(|_| GoogleDriveError::Cancelled);
     let result = tauri::async_runtime::spawn_blocking(move || {
         save_download(&directory, &file_name, |writer| {
-            client.download_file(&file_id, writer, on_progress)
+            client.download_file(&file_id, writer, on_progress, control)
         })
     })
     .await
@@ -597,6 +743,7 @@ async fn run_download(
     });
     match result {
         Ok(saved) => {
+            remove_gate(state, &progress_id);
             transfer_finish(&transfers, &database, &app, &progress_id, "completed", None);
             Ok(DownloadResponse {
                 file_name: saved.file_name,
@@ -604,17 +751,71 @@ async fn run_download(
             })
         }
         Err(message) => {
+            let cancelled = gate.is_cancelled();
+            let (status, error) = if cancelled {
+                ("cancelled", "Transfer cancelled".to_owned())
+            } else {
+                ("error", message)
+            };
+            remove_gate(state, &progress_id);
             transfer_finish(
                 &transfers,
                 &database,
                 &app,
                 &progress_id,
-                "error",
-                Some(message.clone()),
+                status,
+                Some(error.clone()),
             );
-            Err(message)
+            Err(error)
         }
     }
+}
+
+#[tauri::command]
+fn pause_transfer(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    transfer_id: String,
+) -> Result<(), String> {
+    let gate = state
+        .controls
+        .lock()
+        .map_err(|_| "Transfer controls are unavailable".to_owned())?
+        .get(&transfer_id)
+        .cloned()
+        .ok_or_else(|| "Transfer is not active".to_owned())?;
+    gate.pause();
+    set_transfer_status(&state, &app, &transfer_id, "paused", None)
+}
+
+#[tauri::command]
+fn resume_transfer(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    transfer_id: String,
+) -> Result<(), String> {
+    let gate = state
+        .controls
+        .lock()
+        .map_err(|_| "Transfer controls are unavailable".to_owned())?
+        .get(&transfer_id)
+        .cloned()
+        .ok_or_else(|| "Transfer is not active".to_owned())?;
+    gate.resume();
+    set_transfer_status(&state, &app, &transfer_id, "running", None)
+}
+
+#[tauri::command]
+fn cancel_transfer(state: State<'_, AppState>, transfer_id: String) -> Result<(), String> {
+    let gate = state
+        .controls
+        .lock()
+        .map_err(|_| "Transfer controls are unavailable".to_owned())?
+        .get(&transfer_id)
+        .cloned()
+        .ok_or_else(|| "Transfer is not active".to_owned())?;
+    gate.cancel();
+    Ok(())
 }
 
 #[tauri::command]
@@ -630,18 +831,28 @@ async fn retry_transfer(
         .find_transfer(&transfer_id)
         .map_err(|_| "Account database is unavailable".to_owned())?
         .ok_or_else(|| "Transfer was not found".to_owned())?;
-    if row.status == "running" {
-        return Err("Transfer is already running".to_owned());
+    if row.status == "running" || row.status == "paused" {
+        return Err("Transfer is already active".to_owned());
     }
     if row.status == "completed" {
         return Err("Completed transfers cannot be retried".to_owned());
     }
+    let retry_id = row.id.clone();
     match row.direction.as_str() {
         "download" => {
             let file_id = row
                 .file_id
                 .ok_or_else(|| "Transfer metadata is incomplete".to_owned())?;
-            let _ = run_download(app, &state, row.account_id, file_id, row.name, row.total).await?;
+            let _ = run_download(
+                app,
+                &state,
+                row.account_id,
+                file_id,
+                row.name,
+                row.total,
+                Some(retry_id),
+            )
+            .await?;
         }
         "upload" => {
             let local_path = row
@@ -654,6 +865,7 @@ async fn retry_transfer(
                 row.parent_id,
                 std::path::PathBuf::from(local_path),
                 row.name,
+                Some(retry_id),
             )
             .await?;
         }
@@ -700,7 +912,7 @@ fn clear_finished_transfers(state: State<'_, AppState>) -> Result<(), String> {
         .transfers
         .lock()
         .map_err(|_| "Transfer list is unavailable".to_owned())?;
-    list.retain(|record| record.status == "running");
+    list.retain(|record| record.status == "running" || record.status == "paused");
     Ok(())
 }
 
@@ -844,6 +1056,7 @@ fn main() {
             app.manage(AppState {
                 database: Arc::new(Mutex::new(database)),
                 transfers: Arc::new(Mutex::new(initial_transfers)),
+                controls: Arc::new(Mutex::new(HashMap::new())),
             });
             Ok(())
         })
@@ -860,9 +1073,43 @@ fn main() {
             download_google_file,
             preview_google_file,
             retry_transfer,
+            pause_transfer,
+            resume_transfer,
+            cancel_transfer,
             connect_google_drive,
             disconnect_google_drive
         ])
         .run(tauri::generate_context!())
         .expect("error while running Dock Drive");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TransferGate;
+    use std::sync::Arc;
+
+    #[test]
+    fn paused_gate_resumes_waiters() {
+        let gate = Arc::new(TransferGate::new());
+        gate.pause();
+        let waiter = {
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || gate.wait())
+        };
+        gate.resume();
+        assert_eq!(waiter.join().unwrap(), Ok(()));
+    }
+
+    #[test]
+    fn cancelled_gate_aborts_waiters() {
+        let gate = Arc::new(TransferGate::new());
+        gate.pause();
+        let waiter = {
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || gate.wait())
+        };
+        gate.cancel();
+        assert_eq!(waiter.join().unwrap(), Err(()));
+        assert!(gate.is_cancelled());
+    }
 }

@@ -44,6 +44,7 @@ impl GoogleDriveClient {
         file_id: &str,
         output: &mut W,
         mut on_progress: impl FnMut(u64, Option<u64>),
+        mut control: impl FnMut() -> Result<(), GoogleDriveError>,
     ) -> Result<u64, GoogleDriveError> {
         let file_id = validate_drive_id(file_id)?;
         let mut url = Url::parse(FILES_URL).expect("Google Drive files URL is valid");
@@ -64,6 +65,7 @@ impl GoogleDriveClient {
         let mut buffer = [0_u8; 64 * 1024];
         let mut transferred = 0_u64;
         loop {
+            control()?;
             let read = response
                 .read(&mut buffer)
                 .map_err(|_| GoogleDriveError::Request)?;
@@ -75,6 +77,9 @@ impl GoogleDriveClient {
                 .map_err(|_| GoogleDriveError::Request)?;
             transferred += read as u64;
             on_progress(transferred, total);
+        }
+        if total.is_some_and(|total| total != transferred) {
+            return Err(GoogleDriveError::Integrity);
         }
         Ok(transferred)
     }
@@ -187,6 +192,7 @@ impl GoogleDriveClient {
         file_name: &str,
         size: u64,
         on_progress: impl FnMut(u64) + Send + 'static,
+        before_read: impl FnMut() -> Result<(), ()> + Send + 'static,
     ) -> Result<DriveFile, GoogleDriveError> {
         let parent_id = validate_drive_id(parent_id.unwrap_or("root"))?;
         let name = validate_name(file_name)?;
@@ -222,6 +228,7 @@ impl GoogleDriveClient {
             inner: File::open(file_path).map_err(|_| GoogleDriveError::Request)?,
             transferred: 0,
             on_progress: Box::new(on_progress),
+            before_read: Box::new(before_read),
         };
         let response = reqwest::blocking::Client::new()
             .put(location)
@@ -232,10 +239,18 @@ impl GoogleDriveClient {
         if !response.status().is_success() {
             return Err(GoogleDriveError::Request);
         }
-        response
+        let file = response
             .json::<FileResponse>()
-            .map_err(|_| GoogleDriveError::Request)
-            .map(FileResponse::into_drive_file)
+            .map_err(|_| GoogleDriveError::Request)?;
+        if file
+            .size
+            .as_deref()
+            .and_then(|value| value.parse::<u64>().ok())
+            .is_some_and(|remote_size| remote_size != size)
+        {
+            return Err(GoogleDriveError::Integrity);
+        }
+        Ok(file.into_drive_file())
     }
 
     pub fn rename_file(&self, file_id: &str, name: &str) -> Result<DriveFile, GoogleDriveError> {
@@ -312,10 +327,17 @@ struct ProgressReader<R> {
     inner: R,
     transferred: u64,
     on_progress: Box<dyn FnMut(u64) + Send>,
+    before_read: Box<dyn FnMut() -> Result<(), ()> + Send>,
 }
 
 impl<R: Read> Read for ProgressReader<R> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if (self.before_read)().is_err() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "transfer cancelled",
+            ));
+        }
         let read = self.inner.read(buffer)?;
         if read > 0 {
             self.transferred += read as u64;
@@ -476,6 +498,10 @@ pub enum GoogleDriveError {
     UploadSession,
     #[error("Google Drive file is too large to preview")]
     TooLarge,
+    #[error("Google Drive transfer was cancelled")]
+    Cancelled,
+    #[error("Google Drive transfer integrity check failed")]
+    Integrity,
     #[error("Google Drive request failed")]
     Request,
 }
@@ -507,7 +533,7 @@ mod tests {
         let client = GoogleDriveClient::new("client".to_owned(), None, "refresh".to_owned());
         let mut output = Vec::new();
         assert!(matches!(
-            client.download_file("../secret", &mut output, |_, _| {}),
+            client.download_file("../secret", &mut output, |_, _| {}, || Ok(())),
             Err(GoogleDriveError::InvalidId)
         ));
         assert!(output.is_empty());
@@ -558,7 +584,7 @@ mod tests {
                 Err(GoogleDriveError::InvalidName)
             ));
             assert!(matches!(
-                client.upload_file(None, Path::new("missing"), name, 1, |_| {}),
+                client.upload_file(None, Path::new("missing"), name, 1, |_| {}, || Ok(())),
                 Err(GoogleDriveError::InvalidName)
             ));
         }
