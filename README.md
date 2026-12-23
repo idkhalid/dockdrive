@@ -96,10 +96,10 @@ docs/                        Implementation notes and UI reference mockup
 
 - In the Tauri app, Overview shows live remaining and total storage for every connected Google Drive account, or "No account connected"; Telegram and Local remain unconnected.
 - In the Tauri app, Transfers shows real in-memory upload/download history with progress, speed, status, filters, and clear completed. History is kept for the app session only. Sync still uses static UI data; browser preview retains mock overview/transfers data.
-- In the Tauri app, Files lists Google Drive metadata for a connected account with folder navigation, breadcrumb, search, pagination, file details, folder creation, right-click Download/Rename/Delete menu, confirmed move-to-trash, streamed uploads from the native file picker, and streamed binary downloads to the OS Downloads folder. Browser preview retains mock file data.
+- In the Tauri app, Files lists Google Drive metadata for a connected account with folder navigation, breadcrumb, search, pagination, file details, folder creation, right-click Download/Rename/Delete menu, confirmed move-to-trash, image/video preview up to 50 MB, streamed uploads from the native file picker, and streamed binary downloads to the OS Downloads folder. Browser preview retains mock file data.
 - Google Drive account connection uses explicit user action, system browser, PKCE S256, a loopback callback, token exchange, OS credential vault storage, SQLite metadata, and revocation on disconnect.
 - Refresh tokens do not enter the frontend and are not written to SQLite.
-- Google Docs export and range reads remain unimplemented. Telegram, local provider access, persistent transfer queue, sync execution, encryption, and WebDAV also remain unimplemented.
+- Google Docs export and range-based streaming preview remain unimplemented. Telegram, local provider access, persistent transfer queue, sync execution, encryption, and WebDAV also remain unimplemented.
 
 Backend features must follow the architecture and security requirements in `AGENTS.md`.
 

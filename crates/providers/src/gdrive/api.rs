@@ -79,6 +79,49 @@ impl GoogleDriveClient {
         Ok(transferred)
     }
 
+    pub fn read_file_limited(
+        &self,
+        file_id: &str,
+        limit: u64,
+    ) -> Result<Vec<u8>, GoogleDriveError> {
+        let file_id = validate_drive_id(file_id)?;
+        let mut url = Url::parse(FILES_URL).expect("Google Drive files URL is valid");
+        url.path_segments_mut()
+            .map_err(|_| GoogleDriveError::InvalidId)?
+            .push(file_id);
+        url.query_pairs_mut().append_pair("alt", "media");
+        let mut response = reqwest::blocking::Client::new()
+            .get(url)
+            .bearer_auth(self.refresh_access_token()?)
+            .send()
+            .map_err(|_| GoogleDriveError::Request)?;
+        if !response.status().is_success() {
+            return Err(GoogleDriveError::Request);
+        }
+        if response
+            .content_length()
+            .is_some_and(|content_length| content_length > limit)
+        {
+            return Err(GoogleDriveError::TooLarge);
+        }
+
+        let mut bytes = Vec::new();
+        let mut buffer = [0_u8; 64 * 1024];
+        loop {
+            let read = response
+                .read(&mut buffer)
+                .map_err(|_| GoogleDriveError::Request)?;
+            if read == 0 {
+                break;
+            }
+            if bytes.len() as u64 + read as u64 > limit {
+                return Err(GoogleDriveError::TooLarge);
+            }
+            bytes.extend_from_slice(&buffer[..read]);
+        }
+        Ok(bytes)
+    }
+
     pub fn storage_quota(&self) -> Result<StorageQuota, GoogleDriveError> {
         let mut url = Url::parse(ABOUT_URL).expect("Google Drive about URL is valid");
         url.query_pairs_mut()
@@ -431,6 +474,8 @@ pub enum GoogleDriveError {
     InvalidName,
     #[error("Google Drive upload session was not created")]
     UploadSession,
+    #[error("Google Drive file is too large to preview")]
+    TooLarge,
     #[error("Google Drive request failed")]
     Request,
 }
@@ -481,6 +526,10 @@ mod tests {
         ));
         assert!(matches!(
             client.trash_file("bad'id"),
+            Err(GoogleDriveError::InvalidId)
+        ));
+        assert!(matches!(
+            client.read_file_limited("../bad", 1024),
             Err(GoogleDriveError::InvalidId)
         ));
     }

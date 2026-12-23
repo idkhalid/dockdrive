@@ -17,6 +17,8 @@ use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 use uuid::Uuid;
 
+const MAX_PREVIEW_BYTES: u64 = 50 * 1024 * 1024;
+
 struct AppState {
     database: Arc<Mutex<Database>>,
     transfers: Arc<Mutex<Vec<TransferProgressEvent>>>,
@@ -376,6 +378,32 @@ async fn upload_google_file(
     }
 }
 
+#[tauri::command]
+async fn preview_google_file(
+    state: State<'_, AppState>,
+    account_id: String,
+    file_id: String,
+    size: Option<u64>,
+) -> Result<tauri::ipc::Response, String> {
+    if size.is_some_and(|size| size > MAX_PREVIEW_BYTES) {
+        return Err("File is too large to preview. Download it instead.".to_owned());
+    }
+    let client = google_client(&state, &account_id)?;
+    let bytes = tauri::async_runtime::spawn_blocking(move || {
+        client.read_file_limited(&file_id, MAX_PREVIEW_BYTES)
+    })
+    .await
+    .map_err(|_| "Google Drive preview failed".to_owned())?
+    .map_err(|error| match error {
+        GoogleDriveError::InvalidId => "File identifier is invalid".to_owned(),
+        GoogleDriveError::TooLarge => {
+            "File is too large to preview. Download it instead.".to_owned()
+        }
+        _ => "Google Drive preview failed".to_owned(),
+    })?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
 fn drive_file_response(file: DriveFile) -> DriveFileResponse {
     DriveFileResponse {
         id: file.id,
@@ -656,6 +684,7 @@ fn main() {
             trash_google_file,
             upload_google_file,
             download_google_file,
+            preview_google_file,
             connect_google_drive,
             disconnect_google_drive
         ])

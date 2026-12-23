@@ -12,6 +12,7 @@
 - Reads Google Drive storage quota (`about.get`) for the Overview dashboard.
 - Renames files/folders and moves them to Google Drive trash; trash requires explicit confirmation naming the item.
 - Files rows expose a right-click context menu with Download (files only), Rename, and Delete.
+- Previews images and videos up to 50 MB through raw IPC bytes and a temporary Blob URL; larger files are rejected with a download prompt. No raw Google URL or token reaches the frontend.
 
 ## Security
 
@@ -24,7 +25,7 @@
 
 ## IPC and UI
 
-- `list_google_folder`, `create_google_folder`, `rename_google_file`, `trash_google_file`, `upload_google_file`, `download_google_file`, `get_google_storage_quota`, `list_transfers`, and `clear_finished_transfers` expose narrow commands to the desktop frontend.
+- `list_google_folder`, `create_google_folder`, `rename_google_file`, `trash_google_file`, `upload_google_file`, `download_google_file`, `preview_google_file`, `get_google_storage_quota`, `list_transfers`, and `clear_finished_transfers` expose narrow commands to the desktop frontend.
 - Desktop Transfers lists real upload/download records with progress, speed, status, direction filters, and clear completed; history is in-memory for the current app session.
 - Desktop Overview shows live remaining and total storage for every connected Google account, refreshes on focus, every 60 seconds, or manually; without a connected account it shows "No account connected".
 - Files in the Tauri app shows the connected Google Drive root, account selector, folder navigation with breadcrumb, search, pagination, metadata details, folder creation, upload, and binary file download.
@@ -34,4 +35,4 @@
 
 ## Scope
 
-Google Docs/Sheets/Slides export and range reads are not implemented.
+Google Docs/Sheets/Slides export and range-based streaming preview are not implemented. Preview currently loads files up to 50 MB into bounded memory and uses a Blob URL.
