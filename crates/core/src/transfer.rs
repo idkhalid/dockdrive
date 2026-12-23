@@ -7,10 +7,16 @@ use std::{
 use tokio::io::AsyncRead;
 
 pub mod job;
+pub mod scheduler;
 
 pub use job::{
     TransferCheckpoint, TransferJob, TransferJobError, TransferLocation, TransferOperation,
     TransferStateError, TransferStatus,
+};
+pub use scheduler::{
+    CancelToken, ConcurrencyGate, ConcurrencyLimits, ConcurrencyPermit, FixedJitter, Jitter,
+    JobControl, JobFailure, NoopJobStore, RandomJitter, RetryPolicy, SchedulerError,
+    TransferJobStore, TransferScheduler,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]

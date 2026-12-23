@@ -69,3 +69,34 @@
 - Generic jobs are persisted and recovered, but Tauri Google/local transfer execution still uses the existing legacy paths until commits 3-5.
 - No scheduler/auto-start queue processing yet; queued/interrupted jobs remain pending until commit 3.
 - Copy direction is stored as `copy`; legacy Transfers UI direction rendering for copy will be updated with local queue integration.
+
+## Commit 3: Retry, Backoff, Jitter, Bounded Concurrency
+
+### Changes
+
+- Added `core::transfer::scheduler` and re-exported scheduler types from `core::transfer`.
+- Added `CancelToken` with race-safe cancellation and async waiters.
+- Added `RetryPolicy` with exponential backoff, capped max delay, and full jitter (`Jitter` trait, `RandomJitter`, deterministic `FixedJitter` for tests).
+- Added `ConcurrencyLimits` and `ConcurrencyGate` with global and per-provider semaphores; acquisition is cancellable and permits release on drop.
+- Added `TransferJobStore` persistence trait and `NoopJobStore`.
+- Added `TransferScheduler::run`:
+  - Normalizes retryable terminal states through the state machine.
+  - Enforces global/per-provider limits per attempt.
+  - Persists state transitions and attempt counts through the store.
+  - Handles retryable failures with bounded attempts and backoff, permanent failures without retry, and cancellation during waiting/backoff/execution.
+  - Provides `JobControl` cancellation, progress reporting, persisted progress throttling, and persistence-error propagation.
+- Added unit tests for backoff/jitter/cap, retry exhaustion, permanent failure, cancellation, progress persistence, active-job rejection, and global/per-provider concurrency bounds.
+
+### Verification
+
+- `cargo fmt --all -- --check`: passed
+- `cargo check --workspace --all-targets`: passed
+- `cargo test --workspace`: 62 passed (4 app + 30 core + 28 providers), 0 failed
+- `cargo clippy --workspace --all-targets -- -D warnings`: passed
+
+### Known Limitations After Commit 3
+
+- Scheduler is not yet wired into Tauri transfer commands; local upload/download/copy integration is Commit 4.
+- Backoff delay is not persisted as a next-attempt timestamp; a crash during backoff leaves the job Failed and manually retryable.
+- Google Drive legacy upload/download flows still use their existing orchestration until they are migrated to the generic engine.
+- Checksum, cache, TTL cleanup, and end-to-end local integration remain pending.
