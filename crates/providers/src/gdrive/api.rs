@@ -43,6 +43,7 @@ impl GoogleDriveClient {
         &self,
         file_id: &str,
         output: &mut W,
+        mut on_progress: impl FnMut(u64, Option<u64>),
     ) -> Result<u64, GoogleDriveError> {
         let file_id = validate_drive_id(file_id)?;
         let mut url = Url::parse(FILES_URL).expect("Google Drive files URL is valid");
@@ -59,8 +60,9 @@ impl GoogleDriveClient {
             return Err(GoogleDriveError::Request);
         }
 
+        let total = response.content_length();
         let mut buffer = [0_u8; 64 * 1024];
-        let mut total = 0_u64;
+        let mut transferred = 0_u64;
         loop {
             let read = response
                 .read(&mut buffer)
@@ -71,9 +73,10 @@ impl GoogleDriveClient {
             output
                 .write_all(&buffer[..read])
                 .map_err(|_| GoogleDriveError::Request)?;
-            total += read as u64;
+            transferred += read as u64;
+            on_progress(transferred, total);
         }
-        Ok(total)
+        Ok(transferred)
     }
 
     pub fn storage_quota(&self) -> Result<StorageQuota, GoogleDriveError> {
@@ -140,6 +143,7 @@ impl GoogleDriveClient {
         file_path: &Path,
         file_name: &str,
         size: u64,
+        on_progress: impl FnMut(u64) + Send + 'static,
     ) -> Result<DriveFile, GoogleDriveError> {
         let parent_id = validate_drive_id(parent_id.unwrap_or("root"))?;
         let name = validate_name(file_name)?;
@@ -171,11 +175,15 @@ impl GoogleDriveClient {
             .and_then(|value| value.to_str().ok())
             .ok_or(GoogleDriveError::UploadSession)?
             .to_owned();
-        let file = File::open(file_path).map_err(|_| GoogleDriveError::Request)?;
+        let reader = ProgressReader {
+            inner: File::open(file_path).map_err(|_| GoogleDriveError::Request)?,
+            transferred: 0,
+            on_progress: Box::new(on_progress),
+        };
         let response = reqwest::blocking::Client::new()
             .put(location)
             .header(reqwest::header::CONTENT_TYPE, OCTET_STREAM)
-            .body(reqwest::blocking::Body::sized(file, size))
+            .body(reqwest::blocking::Body::sized(reader, size))
             .send()
             .map_err(|_| GoogleDriveError::Request)?;
         if !response.status().is_success() {
@@ -254,6 +262,23 @@ impl GoogleDriveClient {
             .json::<RefreshResponse>()
             .map_err(|_| GoogleDriveError::TokenRefresh)
             .map(|token| token.access_token)
+    }
+}
+
+struct ProgressReader<R> {
+    inner: R,
+    transferred: u64,
+    on_progress: Box<dyn FnMut(u64) + Send>,
+}
+
+impl<R: Read> Read for ProgressReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buffer)?;
+        if read > 0 {
+            self.transferred += read as u64;
+            (self.on_progress)(self.transferred);
+        }
+        Ok(read)
     }
 }
 
@@ -437,7 +462,7 @@ mod tests {
         let client = GoogleDriveClient::new("client".to_owned(), None, "refresh".to_owned());
         let mut output = Vec::new();
         assert!(matches!(
-            client.download_file("../secret", &mut output),
+            client.download_file("../secret", &mut output, |_, _| {}),
             Err(GoogleDriveError::InvalidId)
         ));
         assert!(output.is_empty());
@@ -484,7 +509,7 @@ mod tests {
                 Err(GoogleDriveError::InvalidName)
             ));
             assert!(matches!(
-                client.upload_file(None, Path::new("missing"), name, 1),
+                client.upload_file(None, Path::new("missing"), name, 1, |_| {}),
                 Err(GoogleDriveError::InvalidName)
             ));
         }

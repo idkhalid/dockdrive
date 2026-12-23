@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
-  ArrowDown, ArrowUp, Check, ChevronDown, Cloud, Download, File, Folder, Grid2X2, HardDrive,
+  ArrowDown, ArrowLeft, ArrowUp, Check, ChevronDown, Cloud, Download, File, Folder, Grid2X2, HardDrive,
   Info, LayoutDashboard, List, LockKeyhole, MoreHorizontal, Music2, Pause, Pencil, Play, Plus,
   RefreshCw, Search, Settings, Shuffle, Trash2, Upload, UserRound, X
 } from "lucide-react";
@@ -60,15 +60,47 @@ function Accounts() {
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [message, setMessage] = useState("");
   const [connecting, setConnecting] = useState(false);
+  const [disconnectTarget, setDisconnectTarget] = useState<Account | null>(null);
+  const [disconnecting, setDisconnecting] = useState(false);
   const load = () => { if (isTauri) invoke<Account[]>("list_google_accounts").then(setAccounts).catch(error => setMessage(String(error))); };
   useEffect(() => { let unlisten: (() => void) | undefined; load(); if (isTauri) listen<ConnectEvent>("google-connect-result", event => { setConnecting(false); setMessage(event.payload.message); load(); }).then(listener => { unlisten = listener; }); return () => unlisten?.(); }, []);
+  useEffect(() => {
+    if (!disconnectTarget) return;
+    const close = (event: KeyboardEvent) => { if (event.key === "Escape" && !disconnecting) setDisconnectTarget(null); };
+    window.addEventListener("keydown", close);
+    return () => window.removeEventListener("keydown", close);
+  }, [disconnectTarget, disconnecting]);
   const connect = async () => { setMessage(""); setConnecting(true); try { await invoke("connect_google_drive"); } catch (error) { setConnecting(false); setMessage(String(error)); } };
-  const disconnect = async (id: string) => { setMessage(""); try { await invoke("disconnect_google_drive", { accountId: id }); load(); } catch (error) { setMessage(String(error)); } };
-  return <PageFrame title="Accounts" subtitle="Connect storage providers securely."><section className="card max-w-3xl p-5"><div className="flex flex-wrap items-center gap-4"><span className="flex h-11 w-11 items-center justify-center rounded-full bg-blue-50 text-lg font-bold text-blue-600">G</span><div className="mr-auto"><h2 className="font-semibold">Google Drive</h2><p className="text-sm text-slate-600">OAuth 2.0 connection with PKCE.</p></div><button className="primary-button disabled:cursor-not-allowed disabled:bg-slate-400" disabled={!isTauri || connecting} onClick={connect}>{connecting ? "Waiting for Google..." : "Add Account"}</button></div>{!isTauri && <p className="mt-4 rounded-md bg-amber-50 p-3 text-sm text-amber-800">Google Drive connection is available only in the Tauri desktop app.</p>}{message && <p className="mt-4 rounded-md bg-slate-50 p-3 text-sm text-slate-700">{message}</p>}</section><section className="mt-5 max-w-3xl"><h2 className="mb-3 font-semibold">Connected Accounts</h2>{accounts.length === 0 ? <div className="card p-8 text-center text-sm text-slate-600">No Google Drive accounts connected.</div> : <div className="card divide-y divide-line">{accounts.map(account => <div className="flex items-center gap-3 p-4" key={account.id}><Cloud className="text-blue-600" size={20} /><div className="mr-auto"><b className="block text-sm">{account.email}</b><span className="text-xs text-emerald-600">{account.status}</span></div><button className="rounded-md border border-line px-3 py-1.5 text-sm hover:bg-slate-50" onClick={() => disconnect(account.id)}>Disconnect</button></div>)}</div>}</section></PageFrame>;
+  const disconnect = async () => {
+    if (!disconnectTarget) return;
+    setDisconnecting(true);
+    setMessage("");
+    try {
+      await invoke("disconnect_google_drive", { accountId: disconnectTarget.id });
+      setDisconnectTarget(null);
+      load();
+    } catch (error) {
+      setMessage(String(error));
+    } finally {
+      setDisconnecting(false);
+    }
+  };
+  return <PageFrame title="Accounts" subtitle="Connect storage providers securely."><section className="card max-w-3xl p-5"><div className="flex flex-wrap items-center gap-4"><span className="flex h-11 w-11 items-center justify-center rounded-full bg-blue-50 text-lg font-bold text-blue-600">G</span><div className="mr-auto"><h2 className="font-semibold">Google Drive</h2><p className="text-sm text-slate-600">OAuth 2.0 connection with PKCE.</p></div><button className="primary-button disabled:cursor-not-allowed disabled:bg-slate-400" disabled={!isTauri || connecting} onClick={connect}>{connecting ? "Waiting for Google..." : "Add Account"}</button></div>{!isTauri && <p className="mt-4 rounded-md bg-amber-50 p-3 text-sm text-amber-800">Google Drive connection is available only in the Tauri desktop app.</p>}{message && <p className="mt-4 rounded-md bg-slate-50 p-3 text-sm text-slate-700">{message}</p>}</section><section className="mt-5 max-w-3xl"><h2 className="mb-3 font-semibold">Connected Accounts</h2>{accounts.length === 0 ? <div className="card p-8 text-center text-sm text-slate-600">No Google Drive accounts connected.</div> : <div className="card divide-y divide-line">{accounts.map(account => <div className="flex items-center gap-3 p-4" key={account.id}><Cloud className="text-blue-600" size={20} /><div className="mr-auto"><b className="block text-sm">{account.email}</b><span className="text-xs text-emerald-600">{account.status}</span></div><button className="rounded-md border border-line px-3 py-1.5 text-sm hover:bg-slate-50" onClick={() => setDisconnectTarget(account)}>Disconnect</button></div>)}</div>}</section>{disconnectTarget && <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4" role="dialog" aria-modal="true" aria-labelledby="disconnect-title">
+      <div className="w-full max-w-md rounded-lg bg-white p-5 shadow-xl">
+        <h2 id="disconnect-title" className="font-semibold">Disconnect Google Drive?</h2>
+        <p className="mt-3 text-sm text-slate-700">Disconnect <b className="break-all">{disconnectTarget.email}</b>? Its Google token will be revoked and removed from this device. Remote files will not be deleted.</p>
+        <div className="mt-5 flex justify-end gap-2">
+          <button className="rounded-md border border-line px-3 py-2 text-sm hover:bg-slate-50 disabled:opacity-50" disabled={disconnecting} onClick={() => setDisconnectTarget(null)}>Cancel</button>
+          <button className="rounded-md bg-red-600 px-3 py-2 text-sm font-medium text-white hover:bg-red-700 disabled:bg-red-300" disabled={disconnecting} onClick={() => void disconnect()}>{disconnecting ? "Disconnecting..." : "Disconnect"}</button>
+        </div>
+      </div>
+    </div>}</PageFrame>;
 }
 
 type GoogleFile = { id: string; name: string; mime_type: string; size: number | null; modified_time: string | null };
 type GoogleFilePage = { next_page_token: string | null; files: GoogleFile[] };
+type TransferProgressEvent = { id: string; name: string; direction: "upload" | "download"; transferred: number; total: number | null };
+type Toast = { tone: "success" | "error"; message: string };
 const GOOGLE_FOLDER_MIME = "application/vnd.google-apps.folder";
 
 function formatBytes(size: number | null) {
@@ -108,6 +140,8 @@ function GoogleFiles({ onOpenAccounts }: { onOpenAccounts: () => void }) {
   const [deleteTarget, setDeleteTarget] = useState<GoogleFile | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; file: GoogleFile } | null>(null);
+  const [transfer, setTransfer] = useState<{ direction: "upload" | "download"; name: string; transferred: number; total: number | null } | null>(null);
+  const [toast, setToast] = useState<Toast | null>(null);
   const [loading, setLoading] = useState(false);
   const [loaded, setLoaded] = useState(false);
 
@@ -172,24 +206,48 @@ function GoogleFiles({ onOpenAccounts }: { onOpenAccounts: () => void }) {
   }, [accountId, currentFolderId]);
 
   useEffect(() => {
-    if (!contextMenu) return;
-    const close = (event: KeyboardEvent) => { if (event.key === "Escape") setContextMenu(null); };
+    if (!isTauri) return;
+    let unlisten: (() => void) | undefined;
+    listen<TransferProgressEvent>("transfer-progress", event => {
+      setTransfer({ direction: event.payload.direction, name: event.payload.name, transferred: event.payload.transferred, total: event.payload.total });
+    }).then(listener => { unlisten = listener; });
+    return () => unlisten?.();
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+
+  useEffect(() => {
+    const close = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      if (contextMenu) setContextMenu(null);
+      if (deleteTarget && !deleting) setDeleteTarget(null);
+      if (renameOpen && !renaming) {
+        setRenameOpen(false);
+        setRenameName("");
+      }
+    };
     window.addEventListener("keydown", close);
     return () => window.removeEventListener("keydown", close);
-  }, [contextMenu]);
+  }, [contextMenu, deleteTarget, deleting, renameOpen, renaming]);
 
   const reload = () => { if (accountId) void loadPage(accountId, currentFolderId, null); };
   const downloadFile = async (file: GoogleFile) => {
     setDownloadingId(file.id);
     setError("");
     setNotice("");
+    setToast(null);
     try {
-      const result = await invoke<{ file_name: string; size: number }>("download_google_file", { accountId, fileId: file.id, fileName: file.name });
-      setNotice(`Saved to Downloads: ${result.file_name} (${formatBytes(result.size)})`);
+      const result = await invoke<{ file_name: string; size: number }>("download_google_file", { accountId, fileId: file.id, fileName: file.name, size: file.size });
+      setToast({ tone: "success", message: `Downloaded: ${result.file_name} (${formatBytes(result.size)})` });
     } catch (reason) {
-      setError(String(reason));
+      setToast({ tone: "error", message: String(reason) });
     } finally {
       setDownloadingId("");
+      setTransfer(null);
     }
   };
   const createFolder = async () => {
@@ -214,16 +272,18 @@ function GoogleFiles({ onOpenAccounts }: { onOpenAccounts: () => void }) {
     setUploading(true);
     setError("");
     setNotice("");
+    setToast(null);
     try {
       const uploaded = await invoke<GoogleFile | null>("upload_google_file", { accountId, parentId: currentFolderId });
       if (uploaded) {
-        setNotice(`Uploaded: ${uploaded.name}`);
+        setToast({ tone: "success", message: `Uploaded: ${uploaded.name}` });
         reload();
       }
     } catch (reason) {
-      setError(String(reason));
+      setToast({ tone: "error", message: String(reason) });
     } finally {
       setUploading(false);
+      setTransfer(null);
     }
   };
   const renameFile = async (file: GoogleFile) => {
@@ -263,26 +323,35 @@ function GoogleFiles({ onOpenAccounts }: { onOpenAccounts: () => void }) {
   const visibleFiles = files.filter(file => file.name.toLowerCase().includes(search.toLowerCase()));
   const selectedFile = files.find(file => file.id === selectedId) ?? null;
   const selectedAccount = accounts.find(account => account.id === accountId) ?? null;
+  const busy = uploading || downloadingId !== "";
+  const transferPercent = transfer && transfer.total && transfer.total > 0 ? Math.min(100, Math.floor((transfer.transferred / transfer.total) * 100)) : null;
 
-  return <PageFrame title="Files" toolbar={<><label className="relative"><Search className="absolute left-3 top-2.5 h-4 w-4 text-slate-500" /><input value={search} onChange={event => setSearch(event.target.value)} className="h-9 w-52 rounded-md border border-line bg-slate-50 pl-9 text-xs outline-none focus:border-blue-500" placeholder="Search files..." /></label><button className="icon-button" onClick={reload} title="Refresh"><RefreshCw size={17} /></button><button className="icon-button" title="List view"><List size={17} /></button><button className="icon-button" title="Grid view"><Grid2X2 size={17} /></button><button className="icon-button w-auto gap-2 px-3" onClick={() => { setNewFolderOpen(true); setNewFolderName(""); }}><Folder size={17} />New folder</button><button className="primary-button disabled:bg-slate-400" disabled={uploading} onClick={() => void uploadFile()}><Upload size={17} />{uploading ? "Uploading..." : "Upload"}</button></>}>
+  return <PageFrame title="Files" toolbar={<><label className="relative"><Search className="absolute left-3 top-2.5 h-4 w-4 text-slate-500" /><input value={search} onChange={event => setSearch(event.target.value)} aria-label="Search files" className="h-9 w-52 rounded-md border border-line bg-slate-50 pl-9 text-xs outline-none focus:border-blue-500" placeholder="Search files..." /></label><button className="icon-button" onClick={reload} title="Refresh" aria-label="Refresh files"><RefreshCw size={17} /></button><button className="icon-button" title="List view" aria-label="List view"><List size={17} /></button><button className="icon-button" title="Grid view" aria-label="Grid view"><Grid2X2 size={17} /></button><button className="icon-button w-auto gap-2 px-3 disabled:cursor-not-allowed disabled:opacity-50" disabled={busy} onClick={() => { setNewFolderOpen(true); setNewFolderName(""); }}><Folder size={17} />New folder</button><button className="primary-button disabled:cursor-not-allowed disabled:bg-slate-400" disabled={busy} onClick={() => void uploadFile()}><Upload size={17} />{uploading ? (transfer?.direction === "upload" && transferPercent !== null ? `Uploading ${transferPercent}%` : "Uploading...") : "Upload"}</button></>}>
     <div className="mb-7 flex flex-wrap items-center gap-2 text-sm">
       <button className="hover:text-blue-600" onClick={() => setFolderPath([])}>All files</button>
       <span>/</span>
       <b>{selectedAccount?.email ?? "Google Drive"}</b>
       {folderPath.map((folder, index) => <span key={folder.id} className="flex items-center gap-2"><span>/</span>{index === folderPath.length - 1 ? <b>{folder.name}</b> : <button className="hover:text-blue-600" onClick={() => setFolderPath(prev => prev.slice(0, index + 1))}>{folder.name}</button>}</span>)}
-      {folderPath.length > 0 && <button className="rounded-md border border-line px-2 py-0.5 text-xs hover:bg-slate-50" onClick={() => setFolderPath(prev => prev.slice(0, -1))}>Back</button>}
+      {folderPath.length > 0 && <button className="icon-button" aria-label="Back to parent folder" title="Back" onClick={() => setFolderPath(prev => prev.slice(0, -1))}><ArrowLeft size={17} /></button>}
       {accounts.length > 1 && <select className="ml-auto rounded-md border border-line bg-white px-2 py-1 text-xs" value={accountId} onChange={event => { setFolderPath([]); setAccountId(event.target.value); }}>{accounts.map(account => <option key={account.id} value={account.id}>{account.email}</option>)}</select>}
     </div>
-    {newFolderOpen && <form className="mb-4 flex flex-wrap items-center gap-2" onSubmit={event => { event.preventDefault(); void createFolder(); }}><input autoFocus value={newFolderName} onChange={event => setNewFolderName(event.target.value)} maxLength={255} className="h-9 w-64 rounded-md border border-line px-3 text-sm outline-none focus:border-blue-500" placeholder="Folder name" /><button type="submit" className="primary-button disabled:bg-slate-400" disabled={creatingFolder || !newFolderName.trim()}>{creatingFolder ? "Creating..." : "Create"}</button><button type="button" className="rounded-md border border-line px-3 py-2 text-sm hover:bg-slate-50" onClick={() => { setNewFolderOpen(false); setNewFolderName(""); }}>Cancel</button></form>}
+    {newFolderOpen && <form className="mb-4 flex flex-wrap items-center gap-2" onSubmit={event => { event.preventDefault(); void createFolder(); }}><input autoFocus value={newFolderName} onChange={event => setNewFolderName(event.target.value)} maxLength={255} aria-label="Folder name" className="h-9 w-64 rounded-md border border-line px-3 text-sm outline-none focus:border-blue-500" placeholder="Folder name" /><button type="submit" className="primary-button disabled:bg-slate-400" disabled={creatingFolder || !newFolderName.trim()}>{creatingFolder ? "Creating..." : "Create"}</button><button type="button" className="rounded-md border border-line px-3 py-2 text-sm hover:bg-slate-50" onClick={() => { setNewFolderOpen(false); setNewFolderName(""); }}>Cancel</button></form>}
     {error && <p className="mb-4 rounded-md bg-red-50 p-3 text-sm text-red-700">{error}</p>}
     {notice && <p className="mb-4 rounded-md bg-emerald-50 p-3 text-sm text-emerald-700">{notice}</p>}
-    {loaded && accounts.length === 0 ? <div className="card flex flex-col items-center gap-3 p-10 text-center"><Cloud className="h-10 w-10 text-blue-500" /><div><h2 className="font-semibold">No Google Drive account connected</h2><p className="mt-1 text-sm text-slate-600">Connect an account to browse files stored by Dock Drive.</p></div><button className="primary-button" onClick={onOpenAccounts}>Open Accounts</button></div> : <div className="grid min-h-[430px] grid-cols-1 lg:grid-cols-[1fr_200px]"><div className="overflow-auto"><table className="w-full min-w-[620px] text-sm"><thead><tr className="table-head"><th className="p-3">Name</th><th className="p-3">Location</th><th className="p-3">Size</th><th className="p-3">Modified</th></tr></thead><tbody>{visibleFiles.map(file => { const isFolder = file.mime_type === GOOGLE_FOLDER_MIME; const RowIcon = isFolder ? Folder : File; return <tr className={`table-row cursor-pointer ${selectedId === file.id ? "bg-blue-100" : ""}`} key={file.id} onContextMenu={event => { event.preventDefault(); setSelectedId(file.id); setContextMenu({ x: Math.min(event.clientX, window.innerWidth - 190), y: Math.min(event.clientY, window.innerHeight - 160), file }); }} onClick={() => { if (isFolder) { setSelectedId(""); setFolderPath(prev => [...prev, { id: file.id, name: file.name }]); } else { setSelectedId(file.id); } }}><td className="p-3"><span className="flex items-center gap-3"><RowIcon className={`h-4 w-4 ${isFolder ? "text-amber-400" : "text-blue-500"}`} />{file.name}</span></td><td className="p-3 text-xs">Google Drive</td><td className="p-3 text-xs">{isFolder ? "-" : formatBytes(file.size)}</td><td className="p-3 text-xs">{formatModified(file.modified_time)}</td></tr>})}{loading && <tr><td className="p-3 text-xs text-slate-600" colSpan={4}>Loading files...</td></tr>}{loaded && !loading && visibleFiles.length === 0 && <tr><td className="p-3 text-xs text-slate-600" colSpan={4}>No files found.</td></tr>}</tbody></table>{nextToken && <button className="m-3 rounded-md border border-line px-3 py-1.5 text-sm hover:bg-slate-50 disabled:opacity-50" disabled={loading} onClick={() => void loadPage(accountId, currentFolderId, nextToken)}>Load more</button>}</div><aside className="border-l border-line p-3">{selectedFile ? <><div className="flex h-28 flex-col items-center justify-center rounded-lg border border-line bg-slate-50"><Folder className="h-12 w-12 fill-blue-400 text-blue-500" /><b className="mt-2 break-all text-center text-sm">{selectedFile.name}</b><span className="text-xs text-slate-600">{selectedFile.mime_type === GOOGLE_FOLDER_MIME ? "Folder" : "File"}</span></div><dl className="mt-4 space-y-3 text-xs"><div><dt className="font-semibold">Location</dt><dd>Google Drive</dd></div><div><dt className="font-semibold">Modified</dt><dd>{formatModified(selectedFile.modified_time)}</dd></div><div><dt className="font-semibold">Size</dt><dd>{selectedFile.mime_type === GOOGLE_FOLDER_MIME ? "-" : formatBytes(selectedFile.size)}</dd></div></dl>{selectedFile.mime_type === GOOGLE_FOLDER_MIME ? null : selectedFile.mime_type.startsWith("application/vnd.google-apps.") ? <p className="mt-4 text-xs text-slate-600">Google Docs export is not implemented yet.</p> : <button className="primary-button mt-4 w-full disabled:bg-slate-400" disabled={downloadingId === selectedFile.id} onClick={() => void downloadFile(selectedFile)}><Download size={16} />{downloadingId === selectedFile.id ? "Downloading..." : "Download"}</button>}{renameOpen ? <form className="mt-3 space-y-2" onSubmit={event => { event.preventDefault(); void renameFile(selectedFile); }}><input autoFocus value={renameName} onChange={event => setRenameName(event.target.value)} maxLength={255} className="h-9 w-full rounded-md border border-line px-3 text-xs outline-none focus:border-blue-500" placeholder="New name" /><div className="flex gap-2"><button type="submit" className="primary-button flex-1 py-1.5 disabled:bg-slate-400" disabled={renaming || !renameName.trim()}>{renaming ? "Saving..." : "Save"}</button><button type="button" className="rounded-md border border-line px-3 py-1.5 text-xs hover:bg-slate-50" onClick={() => { setRenameOpen(false); setRenameName(""); }}>Cancel</button></div></form> : <div className="mt-3 flex gap-2"><button className="flex flex-1 items-center justify-center gap-1.5 rounded-md border border-line px-2 py-1.5 text-xs hover:bg-slate-50" onClick={() => { setRenameOpen(true); setRenameName(selectedFile.name); }}><Pencil size={14} />Rename</button><button className="flex flex-1 items-center justify-center gap-1.5 rounded-md border border-line px-2 py-1.5 text-xs text-red-600 hover:bg-red-50" onClick={() => setDeleteTarget(selectedFile)}><Trash2 size={14} />Delete</button></div>}</> : <p className="p-3 text-xs text-slate-600">Select a file to view details.</p>}<div className="mt-5 flex items-center gap-3 rounded-lg border border-line bg-slate-50 p-3 text-xs"><LockKeyhole size={17} /><span><b className="block">Encrypted</b>No</span><Info className="ml-auto" size={15} /></div></aside></div>}
+    {loaded && accounts.length === 0 ? <div className="card flex flex-col items-center gap-3 p-10 text-center"><Cloud className="h-10 w-10 text-blue-500" /><div><h2 className="font-semibold">No Google Drive account connected</h2><p className="mt-1 text-sm text-slate-600">Connect an account to browse files stored by Dock Drive.</p></div><button className="primary-button" onClick={onOpenAccounts}>Open Accounts</button></div> : <div className="grid min-h-[430px] grid-cols-1 lg:grid-cols-[1fr_200px]"><div className="overflow-auto"><table className="w-full min-w-[620px] text-sm"><thead><tr className="table-head"><th className="p-3">Name</th><th className="p-3">Location</th><th className="p-3">Size</th><th className="p-3">Modified</th></tr></thead><tbody>{visibleFiles.map(file => { const isFolder = file.mime_type === GOOGLE_FOLDER_MIME; const RowIcon = isFolder ? Folder : File; return <tr className={`table-row cursor-pointer ${selectedId === file.id ? "bg-blue-100" : ""}`} key={file.id} onContextMenu={event => { event.preventDefault(); setSelectedId(file.id); setContextMenu({ x: Math.min(event.clientX, window.innerWidth - 190), y: Math.min(event.clientY, window.innerHeight - 160), file }); }} onClick={() => { if (isFolder) { setSelectedId(""); setFolderPath(prev => [...prev, { id: file.id, name: file.name }]); } else { setSelectedId(file.id); } }}><td className="p-3"><span className="flex items-center gap-3"><RowIcon className={`h-4 w-4 ${isFolder ? "text-amber-400" : "text-blue-500"}`} />{file.name}</span></td><td className="p-3 text-xs">Google Drive</td><td className="p-3 text-xs">{isFolder ? "-" : formatBytes(file.size)}</td><td className="p-3 text-xs">{formatModified(file.modified_time)}</td></tr>})}{loading && files.length === 0 && Array.from({ length: 4 }).map((_, index) => <tr key={`skeleton-${index}`} className="table-row"><td className="p-3" colSpan={4}><div className="h-4 animate-pulse rounded bg-slate-100" /></td></tr>)}{loading && files.length > 0 && <tr><td className="p-3 text-xs text-slate-600" colSpan={4}>Loading files...</td></tr>}{loaded && !loading && visibleFiles.length === 0 && <tr><td className="p-3 text-xs text-slate-600" colSpan={4}>No files found.</td></tr>}</tbody></table>{nextToken && <button className="m-3 rounded-md border border-line px-3 py-1.5 text-sm hover:bg-slate-50 disabled:opacity-50" disabled={loading} onClick={() => void loadPage(accountId, currentFolderId, nextToken)}>Load more</button>}</div><aside className="border-l border-line p-3">{selectedFile ? <><div className="flex h-28 flex-col items-center justify-center rounded-lg border border-line bg-slate-50"><Folder className="h-12 w-12 fill-blue-400 text-blue-500" /><b className="mt-2 break-all text-center text-sm">{selectedFile.name}</b><span className="text-xs text-slate-600">{selectedFile.mime_type === GOOGLE_FOLDER_MIME ? "Folder" : "File"}</span></div><dl className="mt-4 space-y-3 text-xs"><div><dt className="font-semibold">Location</dt><dd>Google Drive</dd></div><div><dt className="font-semibold">Modified</dt><dd>{formatModified(selectedFile.modified_time)}</dd></div><div><dt className="font-semibold">Size</dt><dd>{selectedFile.mime_type === GOOGLE_FOLDER_MIME ? "-" : formatBytes(selectedFile.size)}</dd></div></dl>{selectedFile.mime_type === GOOGLE_FOLDER_MIME ? null : selectedFile.mime_type.startsWith("application/vnd.google-apps.") ? <p className="mt-4 text-xs text-slate-600">Google Docs export is not implemented yet.</p> : <button className="primary-button mt-4 w-full disabled:cursor-not-allowed disabled:bg-slate-400" disabled={busy || downloadingId === selectedFile.id} onClick={() => void downloadFile(selectedFile)}><Download size={16} />{downloadingId === selectedFile.id ? (transferPercent !== null ? `Downloading ${transferPercent}%` : "Downloading...") : "Download"}</button>}{renameOpen ? <form className="mt-3 space-y-2" onSubmit={event => { event.preventDefault(); void renameFile(selectedFile); }}><input autoFocus value={renameName} onChange={event => setRenameName(event.target.value)} maxLength={255} aria-label="New file name" className="h-9 w-full rounded-md border border-line px-3 text-xs outline-none focus:border-blue-500" placeholder="New name" /><div className="flex gap-2"><button type="submit" className="primary-button flex-1 py-1.5 disabled:bg-slate-400" disabled={busy || renaming || !renameName.trim()}>{renaming ? "Saving..." : "Save"}</button><button type="button" className="rounded-md border border-line px-3 py-1.5 text-xs hover:bg-slate-50" onClick={() => { setRenameOpen(false); setRenameName(""); }}>Cancel</button></div></form> : <div className="mt-3 flex gap-2"><button className="flex flex-1 items-center justify-center gap-1.5 rounded-md border border-line px-2 py-1.5 text-xs hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50" disabled={busy} onClick={() => { setRenameOpen(true); setRenameName(selectedFile.name); }}><Pencil size={14} />Rename</button><button className="flex flex-1 items-center justify-center gap-1.5 rounded-md border border-line px-2 py-1.5 text-xs text-red-600 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50" disabled={busy} onClick={() => setDeleteTarget(selectedFile)}><Trash2 size={14} />Delete</button></div>}</> : <p className="p-3 text-xs text-slate-600">Select a file to view details.</p>}<div className="mt-5 flex items-center gap-3 rounded-lg border border-line bg-slate-50 p-3 text-xs"><LockKeyhole size={17} /><span><b className="block">Encrypted</b>No</span><Info className="ml-auto" size={15} /></div></aside></div>}
+    {(transfer || toast) && <div className="fixed bottom-4 right-4 z-[60] w-80 rounded-lg border border-line bg-white p-4 shadow-xl" role="status" aria-live="polite">
+      {transfer ? <>
+        <div className="flex items-center justify-between gap-2 text-sm font-medium"><span className="truncate">{transfer.direction === "upload" ? "Uploading" : "Downloading"}: {transfer.name || "..."}</span><span>{transferPercent !== null ? `${transferPercent}%` : ""}</span></div>
+        <div className="mt-3 h-2 overflow-hidden rounded-full bg-slate-200"><div className={`h-full rounded-full ${transfer.direction === "upload" ? "bg-brand" : "bg-emerald-500"} ${transferPercent === null ? "animate-pulse" : ""}`} style={{ width: transferPercent !== null ? `${transferPercent}%` : "100%" }} /></div>
+        <p className="mt-2 text-xs text-slate-600">{formatBytes(transfer.transferred)}{transfer.total ? ` of ${formatBytes(transfer.total)}` : ""}</p>
+      </> : toast ? <div className="flex items-start gap-2 text-sm"><span className={toast.tone === "success" ? "text-emerald-600" : "text-red-600"}>{toast.tone === "success" ? <Check size={18} /> : <Info size={18} />}</span><p className="flex-1 break-words">{toast.message}</p><button aria-label="Dismiss notification" className="text-slate-400 hover:text-slate-600" onClick={() => setToast(null)}><X size={16} /></button></div> : null}
+    </div>}
     {contextMenu && <>
       <div className="fixed inset-0 z-40" onClick={() => setContextMenu(null)} onContextMenu={event => { event.preventDefault(); setContextMenu(null); }} />
       <div className="fixed z-50 w-44 rounded-md border border-line bg-white py-1 text-sm shadow-lg" style={{ left: contextMenu.x, top: contextMenu.y }} onContextMenu={event => event.preventDefault()}>
-        {contextMenu.file.mime_type !== GOOGLE_FOLDER_MIME && !contextMenu.file.mime_type.startsWith("application/vnd.google-apps.") && <button className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-slate-50" onClick={() => { const file = contextMenu.file; setContextMenu(null); void downloadFile(file); }}><Download size={15} />Download</button>}
-        <button className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-slate-50" onClick={() => { const file = contextMenu.file; setContextMenu(null); setSelectedId(file.id); setRenameOpen(true); setRenameName(file.name); }}><Pencil size={15} />Rename</button>
-        <button className="flex w-full items-center gap-2 px-3 py-2 text-left text-red-600 hover:bg-red-50" onClick={() => { const file = contextMenu.file; setContextMenu(null); setDeleteTarget(file); }}><Trash2 size={15} />Delete</button>
+        {contextMenu.file.mime_type !== GOOGLE_FOLDER_MIME && !contextMenu.file.mime_type.startsWith("application/vnd.google-apps.") && <button className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50" disabled={busy} onClick={() => { const file = contextMenu.file; setContextMenu(null); void downloadFile(file); }}><Download size={15} />Download</button>}
+        <button className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50" disabled={busy} onClick={() => { const file = contextMenu.file; setContextMenu(null); setSelectedId(file.id); setRenameOpen(true); setRenameName(file.name); }}><Pencil size={15} />Rename</button>
+        <button className="flex w-full items-center gap-2 px-3 py-2 text-left text-red-600 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50" disabled={busy} onClick={() => { const file = contextMenu.file; setContextMenu(null); setDeleteTarget(file); }}><Trash2 size={15} />Delete</button>
       </div>
     </>}
     {deleteTarget && <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4" role="dialog" aria-modal="true" aria-labelledby="delete-title">

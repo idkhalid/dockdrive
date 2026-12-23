@@ -10,6 +10,7 @@ use dockdrive_providers::gdrive::{
 use std::{
     env, fs,
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
@@ -52,6 +53,15 @@ struct FilePageResponse {
 struct DownloadResponse {
     file_name: String,
     size: u64,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct TransferProgressEvent {
+    id: String,
+    name: String,
+    direction: &'static str,
+    transferred: u64,
+    total: Option<u64>,
 }
 
 #[derive(serde::Serialize)]
@@ -223,8 +233,43 @@ async fn upload_google_file(
         .ok_or_else(|| "Selected file name is invalid".to_owned())?
         .to_owned();
     let size = metadata.len();
+    let progress_id = Uuid::new_v4().to_string();
+    let progress_name = file_name.clone();
+    let _ = app.emit(
+        "transfer-progress",
+        TransferProgressEvent {
+            id: progress_id.clone(),
+            name: progress_name.clone(),
+            direction: "upload",
+            transferred: 0,
+            total: Some(size),
+        },
+    );
+    let progress_app = app.clone();
+    let mut last_percent = u64::MAX;
+    let mut last_emit = Instant::now();
+    let on_progress = move |transferred: u64| {
+        let percent = transferred
+            .saturating_mul(100)
+            .checked_div(size)
+            .unwrap_or(100);
+        if percent != last_percent || last_emit.elapsed() >= Duration::from_millis(250) {
+            last_percent = percent;
+            last_emit = Instant::now();
+            let _ = progress_app.emit(
+                "transfer-progress",
+                TransferProgressEvent {
+                    id: progress_id.clone(),
+                    name: progress_name.clone(),
+                    direction: "upload",
+                    transferred,
+                    total: Some(size),
+                },
+            );
+        }
+    };
     let file = tauri::async_runtime::spawn_blocking(move || {
-        client.upload_file(parent_id.as_deref(), &path, &file_name, size)
+        client.upload_file(parent_id.as_deref(), &path, &file_name, size, on_progress)
     })
     .await
     .map_err(|_| "Google Drive upload failed".to_owned())?
@@ -254,15 +299,52 @@ async fn download_google_file(
     account_id: String,
     file_id: String,
     file_name: String,
+    size: Option<u64>,
 ) -> Result<DownloadResponse, String> {
     let client = google_client(&state, &account_id)?;
     let directory = app
         .path()
         .download_dir()
         .map_err(|_| "Downloads folder is unavailable".to_owned())?;
+    let progress_id = Uuid::new_v4().to_string();
+    let progress_name = file_name.clone();
+    let _ = app.emit(
+        "transfer-progress",
+        TransferProgressEvent {
+            id: progress_id.clone(),
+            name: progress_name.clone(),
+            direction: "download",
+            transferred: 0,
+            total: size,
+        },
+    );
+    let progress_app = app.clone();
+    let mut last_percent = u64::MAX;
+    let mut last_emit = Instant::now();
+    let on_progress = move |transferred: u64, content_length: Option<u64>| {
+        let total = content_length.or(size);
+        let percent = total
+            .filter(|value| *value > 0)
+            .map(|value| transferred.saturating_mul(100) / value)
+            .unwrap_or(u64::MAX);
+        if percent != last_percent || last_emit.elapsed() >= Duration::from_millis(250) {
+            last_percent = percent;
+            last_emit = Instant::now();
+            let _ = progress_app.emit(
+                "transfer-progress",
+                TransferProgressEvent {
+                    id: progress_id.clone(),
+                    name: progress_name.clone(),
+                    direction: "download",
+                    transferred,
+                    total,
+                },
+            );
+        }
+    };
     let saved = tauri::async_runtime::spawn_blocking(move || {
         save_download(&directory, &file_name, |writer| {
-            client.download_file(&file_id, writer)
+            client.download_file(&file_id, writer, on_progress)
         })
     })
     .await
