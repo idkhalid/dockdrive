@@ -57,15 +57,13 @@ npm run tauri dev
 
 ## Google Drive Connection
 
-Google Drive connection is available only in the Tauri desktop app. Set the credentials for a Google OAuth **Desktop app** before starting it:
+Google Drive connection is available only in the Tauri desktop app. Set the credentials for a Google OAuth **Desktop app** before starting it. For local development, copy `.env.example` to `.env` and fill the values; `npm run tauri dev` loads `.env` automatically.
 
 ```powershell
-$env:DOCKDRIVE_GOOGLE_CLIENT_ID = "your-client-id.apps.googleusercontent.com"
-$env:DOCKDRIVE_GOOGLE_CLIENT_SECRET = "client-secret-from-google-oauth-json"
 npm run tauri dev
 ```
 
-The client secret is runtime configuration only. Do not commit it, store it in SQLite, or put it in frontend code. Optional `DOCKDRIVE_GOOGLE_SCOPES` switches allowlisted scopes after verification without code changes; default remains `drive.file`. See [`docs/Google-Account-Connect.md`](docs/Google-Account-Connect.md).
+PowerShell environment variables with the same names also work. `.env` is gitignored; never commit it or put real credentials in `.env.example`. The client secret is runtime configuration only; do not store it in SQLite or frontend code. Optional `DOCKDRIVE_GOOGLE_SCOPES` switches allowlisted scopes after verification without code changes; default remains `drive.file`. See [`docs/Google-Account-Connect.md`](docs/Google-Account-Connect.md).
 
 ## Verification
 
@@ -97,7 +95,7 @@ docs/                        Implementation notes and UI reference mockup
 ## Current Scope
 
 - In the Tauri app, Overview shows live remaining and total storage for every connected Google Drive account, or "No account connected"; Telegram and Local remain unconnected.
-- Transfers and sync use static UI data; browser preview retains mock overview data.
+- In the Tauri app, Transfers shows real in-memory upload/download history with progress, speed, status, filters, and clear completed. History is kept for the app session only. Sync still uses static UI data; browser preview retains mock overview/transfers data.
 - In the Tauri app, Files lists Google Drive metadata for a connected account with folder navigation, breadcrumb, search, pagination, file details, folder creation, right-click Download/Rename/Delete menu, confirmed move-to-trash, streamed uploads from the native file picker, and streamed binary downloads to the OS Downloads folder. Browser preview retains mock file data.
 - Google Drive account connection uses explicit user action, system browser, PKCE S256, a loopback callback, token exchange, OS credential vault storage, SQLite metadata, and revocation on disconnect.
 - Refresh tokens do not enter the frontend and are not written to SQLite.

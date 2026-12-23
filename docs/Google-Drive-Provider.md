@@ -24,7 +24,8 @@
 
 ## IPC and UI
 
-- `list_google_folder`, `create_google_folder`, `rename_google_file`, `trash_google_file`, `upload_google_file`, `download_google_file`, and `get_google_storage_quota` expose narrow commands to the desktop frontend.
+- `list_google_folder`, `create_google_folder`, `rename_google_file`, `trash_google_file`, `upload_google_file`, `download_google_file`, `get_google_storage_quota`, `list_transfers`, and `clear_finished_transfers` expose narrow commands to the desktop frontend.
+- Desktop Transfers lists real upload/download records with progress, speed, status, direction filters, and clear completed; history is in-memory for the current app session.
 - Desktop Overview shows live remaining and total storage for every connected Google account, refreshes on focus, every 60 seconds, or manually; without a connected account it shows "No account connected".
 - Files in the Tauri app shows the connected Google Drive root, account selector, folder navigation with breadcrumb, search, pagination, metadata details, folder creation, upload, and binary file download.
 - Folder and file identifiers from the frontend are validated before use in Drive requests.

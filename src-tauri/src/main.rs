@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 struct AppState {
     database: Arc<Mutex<Database>>,
+    transfers: Arc<Mutex<Vec<TransferProgressEvent>>>,
 }
 
 #[derive(serde::Serialize)]
@@ -60,8 +61,82 @@ struct TransferProgressEvent {
     id: String,
     name: String,
     direction: &'static str,
+    provider: &'static str,
+    status: &'static str,
     transferred: u64,
     total: Option<u64>,
+    speed_bps: Option<u64>,
+    error: Option<String>,
+}
+
+fn transfer_start(
+    transfers: &Arc<Mutex<Vec<TransferProgressEvent>>>,
+    app: &AppHandle,
+    id: &str,
+    name: &str,
+    direction: &'static str,
+    total: Option<u64>,
+) {
+    let event = TransferProgressEvent {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        direction,
+        provider: "Google Drive",
+        status: "running",
+        transferred: 0,
+        total,
+        speed_bps: None,
+        error: None,
+    };
+    if let Ok(mut list) = transfers.lock() {
+        list.insert(0, event.clone());
+        if list.len() > 100 {
+            list.truncate(100);
+        }
+    }
+    let _ = app.emit("transfer-progress", event);
+}
+
+fn transfer_update(
+    transfers: &Arc<Mutex<Vec<TransferProgressEvent>>>,
+    app: &AppHandle,
+    id: &str,
+    transferred: u64,
+    total: Option<u64>,
+    speed_bps: Option<u64>,
+) {
+    let event = transfers.lock().ok().and_then(|mut list| {
+        let record = list.iter_mut().find(|record| record.id == id)?;
+        record.transferred = transferred;
+        record.total = total.or(record.total);
+        record.speed_bps = speed_bps;
+        Some(record.clone())
+    });
+    if let Some(event) = event {
+        let _ = app.emit("transfer-progress", event);
+    }
+}
+
+fn transfer_finish(
+    transfers: &Arc<Mutex<Vec<TransferProgressEvent>>>,
+    app: &AppHandle,
+    id: &str,
+    status: &'static str,
+    error: Option<String>,
+) {
+    let event = transfers.lock().ok().and_then(|mut list| {
+        let record = list.iter_mut().find(|record| record.id == id)?;
+        record.status = status;
+        record.speed_bps = None;
+        record.error = error;
+        if status == "completed" {
+            record.transferred = record.total.unwrap_or(record.transferred);
+        }
+        Some(record.clone())
+    });
+    if let Some(event) = event {
+        let _ = app.emit("transfer-progress", event);
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -235,17 +310,19 @@ async fn upload_google_file(
     let size = metadata.len();
     let progress_id = Uuid::new_v4().to_string();
     let progress_name = file_name.clone();
-    let _ = app.emit(
-        "transfer-progress",
-        TransferProgressEvent {
-            id: progress_id.clone(),
-            name: progress_name.clone(),
-            direction: "upload",
-            transferred: 0,
-            total: Some(size),
-        },
+    let transfers = Arc::clone(&state.transfers);
+    transfer_start(
+        &transfers,
+        &app,
+        &progress_id,
+        &progress_name,
+        "upload",
+        Some(size),
     );
     let progress_app = app.clone();
+    let progress_transfers = Arc::clone(&transfers);
+    let event_id = progress_id.clone();
+    let progress_started = Instant::now();
     let mut last_percent = u64::MAX;
     let mut last_emit = Instant::now();
     let on_progress = move |transferred: u64| {
@@ -256,30 +333,47 @@ async fn upload_google_file(
         if percent != last_percent || last_emit.elapsed() >= Duration::from_millis(250) {
             last_percent = percent;
             last_emit = Instant::now();
-            let _ = progress_app.emit(
-                "transfer-progress",
-                TransferProgressEvent {
-                    id: progress_id.clone(),
-                    name: progress_name.clone(),
-                    direction: "upload",
-                    transferred,
-                    total: Some(size),
-                },
+            let elapsed = progress_started.elapsed().as_secs_f64();
+            let speed = (elapsed > 0.0).then(|| (transferred as f64 / elapsed) as u64);
+            transfer_update(
+                &progress_transfers,
+                &progress_app,
+                &event_id,
+                transferred,
+                Some(size),
+                speed,
             );
         }
     };
-    let file = tauri::async_runtime::spawn_blocking(move || {
+    let result = tauri::async_runtime::spawn_blocking(move || {
         client.upload_file(parent_id.as_deref(), &path, &file_name, size, on_progress)
     })
     .await
-    .map_err(|_| "Google Drive upload failed".to_owned())?
-    .map_err(|error| match error {
-        GoogleDriveError::InvalidName => "File name is invalid".to_owned(),
-        GoogleDriveError::InvalidId => "Upload folder is invalid".to_owned(),
-        GoogleDriveError::UploadSession => "Google Drive upload session failed".to_owned(),
-        _ => "Google Drive upload failed".to_owned(),
-    })?;
-    Ok(Some(drive_file_response(file)))
+    .map_err(|_| "Google Drive upload failed".to_owned())
+    .and_then(|result| {
+        result.map_err(|error| match error {
+            GoogleDriveError::InvalidName => "File name is invalid".to_owned(),
+            GoogleDriveError::InvalidId => "Upload folder is invalid".to_owned(),
+            GoogleDriveError::UploadSession => "Google Drive upload session failed".to_owned(),
+            _ => "Google Drive upload failed".to_owned(),
+        })
+    });
+    match result {
+        Ok(file) => {
+            transfer_finish(&transfers, &app, &progress_id, "completed", None);
+            Ok(Some(drive_file_response(file)))
+        }
+        Err(message) => {
+            transfer_finish(
+                &transfers,
+                &app,
+                &progress_id,
+                "error",
+                Some(message.clone()),
+            );
+            Err(message)
+        }
+    }
 }
 
 fn drive_file_response(file: DriveFile) -> DriveFileResponse {
@@ -308,17 +402,19 @@ async fn download_google_file(
         .map_err(|_| "Downloads folder is unavailable".to_owned())?;
     let progress_id = Uuid::new_v4().to_string();
     let progress_name = file_name.clone();
-    let _ = app.emit(
-        "transfer-progress",
-        TransferProgressEvent {
-            id: progress_id.clone(),
-            name: progress_name.clone(),
-            direction: "download",
-            transferred: 0,
-            total: size,
-        },
+    let transfers = Arc::clone(&state.transfers);
+    transfer_start(
+        &transfers,
+        &app,
+        &progress_id,
+        &progress_name,
+        "download",
+        size,
     );
     let progress_app = app.clone();
+    let progress_transfers = Arc::clone(&transfers);
+    let event_id = progress_id.clone();
+    let progress_started = Instant::now();
     let mut last_percent = u64::MAX;
     let mut last_emit = Instant::now();
     let on_progress = move |transferred: u64, content_length: Option<u64>| {
@@ -330,33 +426,50 @@ async fn download_google_file(
         if percent != last_percent || last_emit.elapsed() >= Duration::from_millis(250) {
             last_percent = percent;
             last_emit = Instant::now();
-            let _ = progress_app.emit(
-                "transfer-progress",
-                TransferProgressEvent {
-                    id: progress_id.clone(),
-                    name: progress_name.clone(),
-                    direction: "download",
-                    transferred,
-                    total,
-                },
+            let elapsed = progress_started.elapsed().as_secs_f64();
+            let speed = (elapsed > 0.0).then(|| (transferred as f64 / elapsed) as u64);
+            transfer_update(
+                &progress_transfers,
+                &progress_app,
+                &event_id,
+                transferred,
+                total,
+                speed,
             );
         }
     };
-    let saved = tauri::async_runtime::spawn_blocking(move || {
+    let result = tauri::async_runtime::spawn_blocking(move || {
         save_download(&directory, &file_name, |writer| {
             client.download_file(&file_id, writer, on_progress)
         })
     })
     .await
-    .map_err(|_| "Google Drive download failed".to_owned())?
-    .map_err(|error| match error {
-        TransferError::Io(_) => "Downloads folder could not be written",
-        TransferError::Write(_) => "Google Drive download failed",
-    })?;
-    Ok(DownloadResponse {
-        file_name: saved.file_name,
-        size: saved.size,
-    })
+    .map_err(|_| "Google Drive download failed".to_owned())
+    .and_then(|result| {
+        result.map_err(|error| match error {
+            TransferError::Io(_) => "Downloads folder could not be written".to_owned(),
+            TransferError::Write(_) => "Google Drive download failed".to_owned(),
+        })
+    });
+    match result {
+        Ok(saved) => {
+            transfer_finish(&transfers, &app, &progress_id, "completed", None);
+            Ok(DownloadResponse {
+                file_name: saved.file_name,
+                size: saved.size,
+            })
+        }
+        Err(message) => {
+            transfer_finish(
+                &transfers,
+                &app,
+                &progress_id,
+                "error",
+                Some(message.clone()),
+            );
+            Err(message)
+        }
+    }
 }
 
 fn file_page_response(page: FilePage) -> FilePageResponse {
@@ -374,6 +487,25 @@ fn file_page_response(page: FilePage) -> FilePageResponse {
             })
             .collect(),
     }
+}
+
+#[tauri::command]
+fn list_transfers(state: State<'_, AppState>) -> Result<Vec<TransferProgressEvent>, String> {
+    state
+        .transfers
+        .lock()
+        .map(|list| list.clone())
+        .map_err(|_| "Transfer list is unavailable".to_owned())
+}
+
+#[tauri::command]
+fn clear_finished_transfers(state: State<'_, AppState>) -> Result<(), String> {
+    let mut list = state
+        .transfers
+        .lock()
+        .map_err(|_| "Transfer list is unavailable".to_owned())?;
+    list.retain(|record| record.status == "running");
+    Ok(())
 }
 
 #[tauri::command]
@@ -509,10 +641,13 @@ fn main() {
             let database = Database::open(&data_dir.join("dockdrive.sqlite3"))?;
             app.manage(AppState {
                 database: Arc::new(Mutex::new(database)),
+                transfers: Arc::new(Mutex::new(Vec::new())),
             });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            list_transfers,
+            clear_finished_transfers,
             list_google_accounts,
             get_google_storage_quota,
             list_google_folder,

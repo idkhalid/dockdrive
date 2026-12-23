@@ -2,15 +2,24 @@
 
 ## Configuration
 
-Set the Google Desktop OAuth client ID before launching the Tauri app:
+For local development, copy `.env.example` to `.env` and fill values from your Google OAuth Desktop client JSON:
+
+```dotenv
+DOCKDRIVE_GOOGLE_CLIENT_ID=your-client-id.apps.googleusercontent.com
+DOCKDRIVE_GOOGLE_CLIENT_SECRET=client-secret-from-downloaded-desktop-oauth-json
+```
+
+Then run:
 
 ```powershell
-$env:DOCKDRIVE_GOOGLE_CLIENT_ID = "your-client-id.apps.googleusercontent.com"
-$env:DOCKDRIVE_GOOGLE_CLIENT_SECRET = "client-secret-from-downloaded-desktop-oauth-json"
 npm run tauri dev
 ```
 
-Use a Google OAuth **Desktop app** client. The client secret is read only from the runtime environment, never embedded, logged, or stored. Google requires it for this configured client.
+The `tauri` npm script loads `.env` automatically. `.env` is gitignored; `.env.example` contains placeholders only. Do not commit `.env` or put real credentials in `.env.example`.
+
+Alternatively, set the same variables in PowerShell before running `npm run tauri dev`.
+
+Use a Google OAuth **Desktop app** client. The client secret is read only at runtime, never embedded in the frontend, logged, or stored in SQLite. Google requires it for this configured client.
 
 ## Scopes
 

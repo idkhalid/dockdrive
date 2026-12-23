@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "tauri": "tauri",
+    "tauri": "node --env-file-if-exists=.env ./node_modules/@tauri-apps/cli/tauri.js",
     "build": "tsc -b && vite build",
     "lint": "eslint .",
     "typecheck": "tsc -b"

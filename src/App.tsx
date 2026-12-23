@@ -383,6 +383,73 @@ function GoogleAccountRow({ entry }: { entry: AccountQuota }) {
   </div>;
 }
 
+type TransferRecord = { id: string; name: string; direction: "upload" | "download"; provider: string; status: "running" | "completed" | "error"; transferred: number; total: number | null; speed_bps: number | null; error: string | null };
+
+function DesktopTransfers() {
+  const [records, setRecords] = useState<TransferRecord[]>([]);
+  const [tab, setTab] = useState<"all" | "upload" | "download">("all");
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
+
+  const load = useCallback(async () => {
+    setError("");
+    try {
+      const list = await invoke<TransferRecord[]>("list_transfers");
+      setRecords(list);
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+    let unlisten: (() => void) | undefined;
+    listen<TransferRecord>("transfer-progress", event => {
+      const record = event.payload;
+      setRecords(prev => {
+        if (prev.some(item => item.id === record.id)) return prev.map(item => item.id === record.id ? record : item);
+        return [record, ...prev].slice(0, 100);
+      });
+    }).then(listener => { unlisten = listener; });
+    return () => unlisten?.();
+  }, [load]);
+
+  const clearCompleted = async () => {
+    try {
+      await invoke("clear_finished_transfers");
+      setRecords(prev => prev.filter(record => record.status === "running"));
+    } catch (reason) {
+      setError(String(reason));
+    }
+  };
+
+  const filtered = records.filter(record => tab === "all" || record.direction === tab);
+  const running = records.filter(record => record.status === "running").length;
+  const hasFinished = records.some(record => record.status !== "running");
+
+  return <PageFrame title="Transfers" toolbar={<button className="icon-button w-auto gap-2 px-3 disabled:cursor-not-allowed disabled:opacity-50" disabled={!hasFinished} onClick={() => void clearCompleted()}><Trash2 size={16} />Clear completed</button>}>
+    <div className="mb-5 flex gap-6 border-b border-line text-sm">
+      {([["all", "All"], ["upload", "Uploads"], ["download", "Downloads"]] as const).map(([value, label]) => <button key={value} className={`pb-2 ${tab === value ? "border-b-2 border-blue-600 font-medium" : "text-slate-600 hover:text-ink"}`} onClick={() => setTab(value)}>{label}</button>)}
+    </div>
+    {error && <p className="mb-4 rounded-md bg-red-50 p-3 text-sm text-red-700">{error}</p>}
+    {loading ? <div className="card p-8 text-center text-sm text-slate-600">Loading transfers...</div> : filtered.length === 0 ? <div className="card p-8 text-center text-sm text-slate-600">No transfers yet.</div> : <div className="overflow-auto"><table className="w-full min-w-[760px] text-sm"><thead><tr className="table-head"><th className="p-3">Name</th><th className="p-3">Direction</th><th className="p-3">Provider</th><th className="p-3">Progress</th><th className="p-3">Size</th><th className="p-3">Speed</th><th className="p-3">Status</th></tr></thead><tbody>{filtered.map(record => {
+      const percent = record.total && record.total > 0 ? Math.min(100, Math.floor((record.transferred / record.total) * 100)) : null;
+      return <tr className="table-row" key={record.id}>
+        <td className="p-3"><span className="flex items-center gap-2"><span className={`flex h-7 w-7 items-center justify-center rounded-md ${record.direction === "upload" ? "bg-blue-50 text-blue-600" : "bg-emerald-50 text-emerald-600"}`}>{record.direction === "upload" ? <ArrowUp size={16} /> : <ArrowDown size={16} />}</span><span className="min-w-0"><span className="block truncate font-medium">{record.name}</span>{record.error && <span className="block text-xs text-red-600">{record.error}</span>}</span></span></td>
+        <td className="p-3 text-xs">{record.direction === "upload" ? "Upload" : "Download"}</td>
+        <td className="p-3 text-xs">{record.provider}</td>
+        <td className="p-3"><span className="flex items-center gap-2"><span className="h-1.5 w-16 overflow-hidden rounded bg-slate-200"><span className={`block h-full rounded ${record.status === "completed" ? "bg-emerald-500" : record.status === "error" ? "bg-red-500" : "bg-blue-500"} ${record.status === "running" && percent === null ? "animate-pulse" : ""}`} style={{ width: percent !== null ? `${percent}%` : "100%" }} /></span><small>{percent !== null ? `${percent}%` : record.status === "running" ? "..." : "-"}</small></span></td>
+        <td className="p-3 text-xs">{record.total ? formatBytes(record.total) : record.transferred > 0 ? formatBytes(record.transferred) : "-"}</td>
+        <td className="p-3 text-xs">{record.status === "running" && record.speed_bps ? `${formatBytes(record.speed_bps)}/s` : "-"}</td>
+        <td className="p-3 text-xs"><span className={`rounded px-1.5 py-0.5 text-xs ${record.status === "completed" ? "bg-emerald-100 text-emerald-700" : record.status === "error" ? "bg-red-100 text-red-700" : "bg-blue-100 text-blue-700"}`}>{record.status === "completed" ? "Completed" : record.status === "error" ? "Error" : "Running"}</span></td>
+      </tr>;
+    })}</tbody></table></div>}
+    <div className="mt-4 flex flex-wrap justify-between gap-2 border-t border-line pt-4 text-xs text-slate-600"><span className="flex gap-2"><HardDrive size={16} />Queue: {records.length} items • {running} active</span><span>History is kept for this app session</span></div>
+  </PageFrame>;
+}
+
 function DesktopOverview({ onOpenAccounts }: { onOpenAccounts: () => void }) {
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [entries, setEntries] = useState<AccountQuota[]>([]);
@@ -444,4 +511,4 @@ function DesktopOverview({ onOpenAccounts }: { onOpenAccounts: () => void }) {
 
 function PageFrame({ title, subtitle, toolbar, children }: { title: string; subtitle?: string; toolbar?: React.ReactNode; children: React.ReactNode }) { return <main className="flex min-w-0 flex-1 flex-col"><header className="flex min-h-20 items-center justify-between gap-3 border-b border-line px-5"><div><h1 className="text-2xl font-bold tracking-tight">{title}</h1>{subtitle && <p className="mt-1 text-sm text-slate-700">{subtitle}</p>}</div>{toolbar && <div className="flex flex-wrap items-center justify-end gap-2">{toolbar}</div>}</header><div className="min-w-0 p-5">{children}</div></main>; }
 
-export function App() { const [page, setPage] = useState<Page>("Overview"); return <div className="flex min-h-screen bg-white"><Sidebar page={page} setPage={setPage} />{page === "Overview" && (isTauri ? <DesktopOverview onOpenAccounts={() => setPage("Accounts")} /> : <Overview />)}{page === "Files" && (isTauri ? <GoogleFiles onOpenAccounts={() => setPage("Accounts")} /> : <Files />)}{page === "Transfers" && <Transfers />}{page === "Sync" && <Sync />}{page === "Accounts" && <Accounts />}</div>; }
+export function App() { const [page, setPage] = useState<Page>("Overview"); return <div className="flex min-h-screen bg-white"><Sidebar page={page} setPage={setPage} />{page === "Overview" && (isTauri ? <DesktopOverview onOpenAccounts={() => setPage("Accounts")} /> : <Overview />)}{page === "Files" && (isTauri ? <GoogleFiles onOpenAccounts={() => setPage("Accounts")} /> : <Files />)}{page === "Transfers" && (isTauri ? <DesktopTransfers /> : <Transfers />)}{page === "Sync" && <Sync />}{page === "Accounts" && <Accounts />}</div>; }
