@@ -171,6 +171,10 @@ pub trait TransferJobStore: Send + Sync {
     fn save(&self, job: &TransferJob) -> Result<(), String>;
 }
 
+pub trait TransferJobObserver: Send + Sync {
+    fn on_job(&self, job: &TransferJob);
+}
+
 pub struct NoopJobStore;
 
 impl TransferJobStore for NoopJobStore {
@@ -201,6 +205,7 @@ pub struct JobControl {
     cancel: CancelToken,
     job: Arc<Mutex<TransferJob>>,
     store: Arc<dyn TransferJobStore>,
+    observer: Option<Arc<dyn TransferJobObserver>>,
     last_persist: Arc<Mutex<Instant>>,
     persistence_error: Arc<Mutex<Option<String>>>,
 }
@@ -215,7 +220,7 @@ impl JobControl {
     }
 
     pub fn report_progress(&self, transferred: u64, total: Option<u64>) {
-        let snapshot = {
+        let (snapshot, should_persist) = {
             let mut job = self
                 .job
                 .lock()
@@ -231,21 +236,65 @@ impl JobControl {
                 final_progress || now.duration_since(*last) >= Duration::from_millis(200);
             if should_persist {
                 *last = now;
-                Some(job.clone())
-            } else {
-                None
             }
+            (job.clone(), should_persist)
         };
-        if let Some(snapshot) = snapshot {
+        if should_persist {
             if let Err(error) = self.store.save(&snapshot) {
-                let mut persistence_error = self
-                    .persistence_error
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if persistence_error.is_none() {
-                    *persistence_error = Some(error);
-                }
+                self.record_persistence_error(error);
             }
+        }
+        if let Some(observer) = &self.observer {
+            observer.on_job(&snapshot);
+        }
+    }
+
+    pub fn set_checkpoint(
+        &self,
+        partial_path: Option<std::path::PathBuf>,
+        session_key: Option<String>,
+    ) {
+        let snapshot = {
+            let mut job = self
+                .job
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            job.checkpoint.partial_path = partial_path;
+            job.checkpoint.session_key = session_key;
+            job.clone()
+        };
+        if let Err(error) = self.store.save(&snapshot) {
+            self.record_persistence_error(error);
+        }
+        if let Some(observer) = &self.observer {
+            observer.on_job(&snapshot);
+        }
+    }
+
+    pub fn set_destination(&self, destination: TransferLocation) {
+        let snapshot = {
+            let mut job = self
+                .job
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            job.destination = destination;
+            job.clone()
+        };
+        if let Err(error) = self.store.save(&snapshot) {
+            self.record_persistence_error(error);
+        }
+        if let Some(observer) = &self.observer {
+            observer.on_job(&snapshot);
+        }
+    }
+
+    fn record_persistence_error(&self, error: String) {
+        let mut persistence_error = self
+            .persistence_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if persistence_error.is_none() {
+            *persistence_error = Some(error);
         }
     }
 
@@ -261,6 +310,7 @@ pub struct TransferScheduler {
     policy: RetryPolicy,
     gate: ConcurrencyGate,
     jitter: Mutex<Box<dyn Jitter>>,
+    observer: Option<Arc<dyn TransferJobObserver>>,
 }
 
 impl TransferScheduler {
@@ -269,12 +319,30 @@ impl TransferScheduler {
             policy,
             gate: ConcurrencyGate::new(limits),
             jitter: Mutex::new(Box::new(RandomJitter)),
+            observer: None,
         }
     }
 
     pub fn with_jitter(mut self, jitter: Box<dyn Jitter>) -> Self {
         self.jitter = Mutex::new(jitter);
         self
+    }
+
+    pub fn with_observer(mut self, observer: Arc<dyn TransferJobObserver>) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
+    fn save(
+        &self,
+        store: &Arc<dyn TransferJobStore>,
+        job: &TransferJob,
+    ) -> Result<(), SchedulerError> {
+        store.save(job).map_err(SchedulerError::Persist)?;
+        if let Some(observer) = &self.observer {
+            observer.on_job(job);
+        }
+        Ok(())
     }
 
     pub async fn run<F, Fut>(
@@ -305,7 +373,7 @@ impl TransferScheduler {
             }
             let snapshot = current.clone();
             drop(current);
-            store.save(&snapshot).map_err(SchedulerError::Persist)?;
+            self.save(&store, &snapshot)?;
         }
 
         loop {
@@ -339,11 +407,12 @@ impl TransferScheduler {
                 current.error = None;
                 current.clone()
             };
-            store.save(&snapshot).map_err(SchedulerError::Persist)?;
+            self.save(&store, &snapshot)?;
             let control = JobControl {
                 cancel: cancel.clone(),
                 job: Arc::clone(&shared),
                 store: Arc::clone(&store),
+                observer: self.observer.clone(),
                 last_persist: Arc::new(Mutex::new(Instant::now())),
                 persistence_error: Arc::new(Mutex::new(None)),
             };
@@ -364,7 +433,7 @@ impl TransferScheduler {
                         }
                         current.clone()
                     };
-                    store.save(&completed).map_err(SchedulerError::Persist)?;
+                    self.save(&store, &completed)?;
                     return Ok(completed);
                 }
                 Err(JobFailure::Cancelled) => {
@@ -380,7 +449,7 @@ impl TransferScheduler {
                         current.error = Some(message.clone());
                         current.clone()
                     };
-                    store.save(&failed).map_err(SchedulerError::Persist)?;
+                    self.save(&store, &failed)?;
                     if failed.attempts >= self.policy.max_attempts {
                         return Ok(failed);
                     }
@@ -403,7 +472,7 @@ impl TransferScheduler {
                         current.error = None;
                         current.clone()
                     };
-                    store.save(&queued).map_err(SchedulerError::Persist)?;
+                    self.save(&store, &queued)?;
                 }
             }
         }
@@ -424,7 +493,7 @@ impl TransferScheduler {
             current.error = Some("Transfer cancelled".to_owned());
             current.clone()
         };
-        store.save(&cancelled).map_err(SchedulerError::Persist)?;
+        self.save(store, &cancelled)?;
         Ok(cancelled)
     }
 
@@ -445,7 +514,7 @@ impl TransferScheduler {
             current.error = Some(message);
             current.clone()
         };
-        store.save(&failed).map_err(SchedulerError::Persist)?;
+        self.save(store, &failed)?;
         Ok(failed)
     }
 }

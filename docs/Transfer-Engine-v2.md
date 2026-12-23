@@ -100,3 +100,37 @@
 - Backoff delay is not persisted as a next-attempt timestamp; a crash during backoff leaves the job Failed and manually retryable.
 - Google Drive legacy upload/download flows still use their existing orchestration until they are migrated to the generic engine.
 - Checksum, cache, TTL cleanup, and end-to-end local integration remain pending.
+
+## Commit 4: Local Upload, Download, Copy Integration
+
+### Changes
+
+- Extended scheduler `JobControl` with immediate-persisted `set_checkpoint` and `set_destination`, plus `TransferJobObserver` notifications for persisted and progress state.
+- Added `core::transfer::executor::execute_job`:
+  - Upload: local file source -> provider destination via bounded `ProgressReader`, cancellation checks, progress reporting, provider error classification.
+  - Download: provider source -> Downloads destination with validated partial checkpoint resume (`resume_offset`), range reads when supported, cancellation checks, atomic finalize, actual destination name persisted, checkpoint cleared on completion.
+  - Copy: provider source -> provider destination streaming through `ProgressReader`, cancellation/progress, typed failures.
+- Added `copy_local_file` Tauri command that duplicates a local file in place with a unique `(copy)` name through the transfer engine.
+- Refactored `upload_local_file`, `download_local_file`, and `copy_local_file` to create persisted `TransferJob`s and execute through `TransferScheduler` + `DatabaseJobStore` + Tauri observer.
+- Added job cancellation registry; `cancel_transfer` cancels generic jobs first, then falls back to legacy Google gates.
+- `retry_transfer` supports generic local jobs through the scheduler; startup auto-resumes queued/interrupted local jobs with bounded concurrency.
+- Startup scheduler configured with retry policy (3 attempts, 1s base, 30s cap, random jitter) and limits (global 4, per-provider 2).
+- Transfers UI now recognizes `copy` direction and `Copies` tab, displays Local provider events, and hides pause/resume for Local jobs while keeping Cancel; Local Files adds Duplicate action in details and context menu.
+- Existing Google Drive upload/download orchestration remains intact and untouched in this commit.
+
+### Verification
+
+- `cargo fmt --all -- --check`: passed
+- `cargo check --workspace --all-targets`: passed
+- `cargo test --workspace`: 64 passed (4 app + 32 core + 28 providers), 0 failed
+- `cargo clippy --workspace --all-targets -- -D warnings`: passed
+- `npm run typecheck`: passed
+- `npm run lint`: passed
+- `npm run build`: passed
+
+### Known Limitations After Commit 4
+
+- Google Drive legacy upload/download orchestration still runs through its existing paths; migrating Google Drive to the generic engine remains.
+- Local downloads resume from validated partial checkpoints; local uploads/copies restart from zero on retry.
+- Local jobs support cancellation but not pause/resume yet.
+- Checksum validation (Commit 5), cache manager (Commit 6), TTL/orphan cleanup (Commit 7), and full integration/regression tests (Commit 8) remain.

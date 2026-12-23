@@ -1,8 +1,10 @@
 use dockdrive_core::{
     db::{Account, Database, TransferRow},
     transfer::{
-        finalize_partial_download, partial_path, resume_offset, save_download_async, SavedDownload,
-        TransferError,
+        execute_job, finalize_partial_download, partial_path, resume_offset, CancelToken,
+        ConcurrencyLimits, RetryPolicy, SavedDownload, TransferError, TransferJob,
+        TransferJobObserver, TransferJobStore, TransferLocation, TransferOperation,
+        TransferScheduler, TransferStatus,
     },
     vault::{KeyringVault, SecretId, Vault, VaultError},
     vfs::{StorageRoot, VfsResolver},
@@ -108,7 +110,77 @@ struct AppState {
     database: Arc<Mutex<Database>>,
     transfers: Arc<Mutex<Vec<TransferProgressEvent>>>,
     controls: Arc<Mutex<HashMap<String, Arc<TransferGate>>>>,
+    job_cancellations: Arc<Mutex<HashMap<String, CancelToken>>>,
+    scheduler: Arc<TransferScheduler>,
     webdav: Arc<Mutex<Option<RunningServer>>>,
+}
+
+struct DatabaseJobStore {
+    database: Arc<Mutex<Database>>,
+}
+
+impl TransferJobStore for DatabaseJobStore {
+    fn save(&self, job: &TransferJob) -> Result<(), String> {
+        let database = self
+            .database
+            .lock()
+            .map_err(|_| "Account database is unavailable".to_owned())?;
+        database
+            .save_transfer_job(job)
+            .map_err(|_| "Transfer state could not be persisted".to_owned())
+    }
+}
+
+struct TauriJobObserver {
+    app: AppHandle,
+    transfers: Arc<Mutex<Vec<TransferProgressEvent>>>,
+}
+
+fn job_provider_label(job: &TransferJob) -> &'static str {
+    let provider = match &job.source {
+        TransferLocation::Provider { provider, .. } => Some(provider.as_str()),
+        _ => match &job.destination {
+            TransferLocation::Provider { provider, .. } => Some(provider.as_str()),
+            _ => None,
+        },
+    };
+    match provider {
+        Some("google_drive") => "Google Drive",
+        Some("local") => "Local",
+        Some(_) => "Provider",
+        None => "Local",
+    }
+}
+
+fn job_progress_event(job: &TransferJob) -> TransferProgressEvent {
+    TransferProgressEvent {
+        id: job.id.clone(),
+        name: job.name.clone(),
+        direction: job.operation.as_str(),
+        provider: job_provider_label(job),
+        status: job.status.as_str(),
+        transferred: job.transferred,
+        total: job.total,
+        speed_bps: None,
+        error: job.error.clone(),
+    }
+}
+
+impl TransferJobObserver for TauriJobObserver {
+    fn on_job(&self, job: &TransferJob) {
+        let event = job_progress_event(job);
+        if let Ok(mut list) = self.transfers.lock() {
+            if let Some(record) = list.iter_mut().find(|record| record.id == event.id) {
+                *record = event.clone();
+            } else {
+                list.insert(0, event.clone());
+                if list.len() > 100 {
+                    list.truncate(100);
+                }
+            }
+        }
+        let _ = self.app.emit("transfer-progress", event);
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -443,6 +515,74 @@ fn local_entry_response(entry: Entry) -> LocalEntryResponse {
     }
 }
 
+fn is_local_job(job: &TransferJob) -> bool {
+    let source_local = match &job.source {
+        TransferLocation::Provider { provider, .. } => provider == "local",
+        _ => true,
+    };
+    let destination_local = match &job.destination {
+        TransferLocation::Provider { provider, .. } => provider == "local",
+        _ => true,
+    };
+    source_local && destination_local
+}
+
+fn require_completed(job: TransferJob) -> Result<TransferJob, String> {
+    if job.status == TransferStatus::Completed {
+        Ok(job)
+    } else {
+        Err(job
+            .error
+            .clone()
+            .unwrap_or_else(|| "Transfer did not complete".to_owned()))
+    }
+}
+
+async fn run_local_job(
+    app: AppHandle,
+    state: &AppState,
+    job: TransferJob,
+) -> Result<TransferJob, String> {
+    let provider = Arc::new(configured_local_provider(state)?) as Arc<dyn StorageProvider>;
+    let checkpoint_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|_| "Download checkpoint folder is unavailable".to_owned())?
+        .join("partials");
+    fs::create_dir_all(&checkpoint_dir)
+        .map_err(|_| "Download checkpoint folder could not be created".to_owned())?;
+    let cancel = CancelToken::new();
+    let job_id = job.id.clone();
+    state
+        .job_cancellations
+        .lock()
+        .map_err(|_| "Transfer controls are unavailable".to_owned())?
+        .insert(job_id.clone(), cancel.clone());
+    let scheduler = Arc::clone(&state.scheduler);
+    let store: Arc<dyn TransferJobStore> = Arc::new(DatabaseJobStore {
+        database: Arc::clone(&state.database),
+    });
+    let result = scheduler
+        .run(job, cancel, store, move |snapshot, control| {
+            let provider = Arc::clone(&provider);
+            let checkpoint_dir = checkpoint_dir.clone();
+            async move { execute_job(&snapshot, &control, provider, &checkpoint_dir).await }
+        })
+        .await;
+    if let Ok(mut callbacks) = state.job_cancellations.lock() {
+        callbacks.remove(&job_id);
+    }
+    result.map_err(|error| error.to_string())
+}
+
+fn local_provider_endpoint(path: RemotePath) -> TransferLocation {
+    TransferLocation::Provider {
+        provider: "local".to_owned(),
+        account_id: LOCAL_ROOT_ACCOUNT_ID.to_owned(),
+        path,
+    }
+}
+
 fn transfer_start(
     transfers: &Arc<Mutex<Vec<TransferProgressEvent>>>,
     database: &Arc<Mutex<Database>>,
@@ -603,9 +743,14 @@ fn transfer_event_from_row(row: &TransferRow) -> TransferProgressEvent {
         name: row.name.clone(),
         direction: match row.direction.as_str() {
             "upload" => "upload",
+            "copy" => "copy",
             _ => "download",
         },
-        provider: "Google Drive",
+        provider: match row.provider.as_str() {
+            "local" => "Local",
+            "google_drive" | "Google Drive" => "Google Drive",
+            _ => "Local",
+        },
         status: match row.status.as_str() {
             "queued" => "queued",
             "completed" => "completed",
@@ -1203,6 +1348,15 @@ fn resume_transfer(
 
 #[tauri::command]
 fn cancel_transfer(state: State<'_, AppState>, transfer_id: String) -> Result<(), String> {
+    let job_cancel = state
+        .job_cancellations
+        .lock()
+        .ok()
+        .and_then(|callbacks| callbacks.get(&transfer_id).cloned());
+    if let Some(cancel) = job_cancel {
+        cancel.cancel();
+        return Ok(());
+    }
     let gate = state
         .controls
         .lock()
@@ -1220,13 +1374,37 @@ async fn retry_transfer(
     state: State<'_, AppState>,
     transfer_id: String,
 ) -> Result<(), String> {
-    let row = state
-        .database
-        .lock()
-        .map_err(|_| "Account database is unavailable".to_owned())?
-        .find_transfer(&transfer_id)
-        .map_err(|_| "Account database is unavailable".to_owned())?
-        .ok_or_else(|| "Transfer was not found".to_owned())?;
+    let (job, row) = {
+        let database = state
+            .database
+            .lock()
+            .map_err(|_| "Account database is unavailable".to_owned())?;
+        (
+            database
+                .transfer_job(&transfer_id)
+                .map_err(|_| "Account database is unavailable".to_owned())?,
+            database
+                .find_transfer(&transfer_id)
+                .map_err(|_| "Account database is unavailable".to_owned())?,
+        )
+    };
+    if let Some(job) = job {
+        if matches!(
+            job.status,
+            TransferStatus::Queued | TransferStatus::Running | TransferStatus::Paused
+        ) {
+            return Err("Transfer is already active".to_owned());
+        }
+        if job.status == TransferStatus::Completed {
+            return Err("Completed transfers cannot be retried".to_owned());
+        }
+        if !is_local_job(&job) {
+            return Err("Only local transfers can be retried by this engine path".to_owned());
+        }
+        let _ = require_completed(run_local_job(app, &state, job).await?)?;
+        return Ok(());
+    }
+    let row = row.ok_or_else(|| "Transfer was not found".to_owned())?;
     if row.status == "running" || row.status == "paused" {
         return Err("Transfer is already active".to_owned());
     }
@@ -1562,10 +1740,12 @@ async fn upload_local_file(
     state: State<'_, AppState>,
     parent_path: String,
 ) -> Result<Option<LocalEntryResponse>, String> {
-    let picked =
-        tauri::async_runtime::spawn_blocking(move || app.dialog().file().blocking_pick_file())
-            .await
-            .map_err(|_| "File picker could not be opened".to_owned())?;
+    let picker_app = app.clone();
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        picker_app.dialog().file().blocking_pick_file()
+    })
+    .await
+    .map_err(|_| "File picker could not be opened".to_owned())?;
     let Some(file) = picked else {
         return Ok(None);
     };
@@ -1589,11 +1769,17 @@ async fn upload_local_file(
         Err(ProviderError::NotFound) => {}
         Err(error) => return Err(map_local_provider_error(error)),
     }
-    let file = tokio::fs::File::open(&source_path)
-        .await
-        .map_err(|_| "Selected file could not be read".to_owned())?;
+    let job = TransferJob::new(
+        Uuid::new_v4().to_string(),
+        file_name,
+        TransferOperation::Upload,
+        TransferLocation::LocalFile(source_path),
+        local_provider_endpoint(target.clone()),
+    )
+    .map_err(|error| error.to_string())?;
+    let _ = require_completed(run_local_job(app, &state, job).await?)?;
     let entry = provider
-        .write(&target, Box::pin(file))
+        .stat(&target)
         .await
         .map_err(map_local_provider_error)?;
     Ok(Some(local_entry_response(entry)))
@@ -1658,21 +1844,100 @@ async fn download_local_file(
     if metadata.is_directory {
         return Err("Folders cannot be downloaded".to_owned());
     }
-    let reader = provider
-        .read(&source)
-        .await
-        .map_err(map_local_provider_error)?;
     let directory = app
         .path()
         .download_dir()
         .map_err(|_| "Downloads folder is unavailable".to_owned())?;
-    let saved = save_download_async(&directory, &name, reader)
-        .await
-        .map_err(|error| format!("Local download failed: {error}"))?;
+    let job = TransferJob::new(
+        Uuid::new_v4().to_string(),
+        name.clone(),
+        TransferOperation::Download,
+        local_provider_endpoint(source),
+        TransferLocation::Downloads {
+            directory,
+            file_name: name.clone(),
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    let completed = require_completed(run_local_job(app, &state, job).await?)?;
+    let file_name = match completed.destination {
+        TransferLocation::Downloads { file_name, .. } => file_name,
+        _ => name,
+    };
     Ok(DownloadResponse {
-        file_name: saved.file_name,
-        size: saved.size,
+        file_name,
+        size: completed.total.unwrap_or(completed.transferred),
     })
+}
+
+#[tauri::command]
+async fn copy_local_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<LocalEntryResponse, String> {
+    let provider = configured_local_provider(&state)?;
+    let source = local_remote_path(&path)?;
+    if source.is_root() {
+        return Err("Local root cannot be copied".to_owned());
+    }
+    let metadata = provider
+        .stat(&source)
+        .await
+        .map_err(map_local_provider_error)?;
+    if metadata.is_directory {
+        return Err("Folders cannot be copied yet".to_owned());
+    }
+    let trimmed = path.trim_matches('/');
+    let (parent, source_name) = trimmed.rsplit_once('/').unwrap_or(("", trimmed));
+    let source_path = std::path::Path::new(source_name);
+    let stem = source_path
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| "Local file name is invalid".to_owned())?;
+    let extension = source_path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| format!(".{value}"))
+        .unwrap_or_default();
+    let mut destination = None;
+    for index in 0..1000 {
+        let candidate = if index == 0 {
+            format!("{stem} (copy){extension}")
+        } else {
+            format!("{stem} (copy {}){extension}", index + 1)
+        };
+        let target = local_child_path(parent, &candidate)?;
+        match provider.stat(&target).await {
+            Err(ProviderError::NotFound) => {
+                destination = Some(target);
+                break;
+            }
+            Ok(_) => continue,
+            Err(error) => return Err(map_local_provider_error(error)),
+        }
+    }
+    let target = destination.ok_or_else(|| "No free copy name is available".to_owned())?;
+    let target_name = target
+        .as_str()
+        .rsplit('/')
+        .next()
+        .unwrap_or(source_name)
+        .to_owned();
+    let job = TransferJob::new(
+        Uuid::new_v4().to_string(),
+        target_name,
+        TransferOperation::Copy,
+        local_provider_endpoint(source),
+        local_provider_endpoint(target.clone()),
+    )
+    .map_err(|error| error.to_string())?;
+    let _ = require_completed(run_local_job(app, &state, job).await?)?;
+    let entry = provider
+        .stat(&target)
+        .await
+        .map_err(map_local_provider_error)?;
+    Ok(local_entry_response(entry))
 }
 
 #[tauri::command]
@@ -1879,16 +2144,56 @@ fn main() {
             for account_id in google_ids {
                 let _ = ensure_google_storage_root(&database, &account_id);
             }
+            let pending_local_jobs = database
+                .transfer_jobs()?
+                .into_iter()
+                .filter(|job| {
+                    matches!(
+                        job.status,
+                        TransferStatus::Queued | TransferStatus::Interrupted
+                    ) && is_local_job(job)
+                })
+                .collect::<Vec<_>>();
             let initial_transfers = database
                 .transfers()?
                 .iter()
                 .map(transfer_event_from_row)
                 .collect();
+            let transfers = Arc::new(Mutex::new(initial_transfers));
+            let scheduler = Arc::new(
+                TransferScheduler::new(
+                    RetryPolicy {
+                        max_attempts: 3,
+                        base_delay: Duration::from_secs(1),
+                        max_delay: Duration::from_secs(30),
+                    },
+                    ConcurrencyLimits {
+                        global: 4,
+                        per_provider: 2,
+                    },
+                )
+                .with_observer(Arc::new(TauriJobObserver {
+                    app: app.handle().clone(),
+                    transfers: Arc::clone(&transfers),
+                })),
+            );
             app.manage(AppState {
                 database: Arc::new(Mutex::new(database)),
-                transfers: Arc::new(Mutex::new(initial_transfers)),
+                transfers,
                 controls: Arc::new(Mutex::new(HashMap::new())),
+                job_cancellations: Arc::new(Mutex::new(HashMap::new())),
+                scheduler,
                 webdav: Arc::new(Mutex::new(None)),
+            });
+            let resume_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                for job in pending_local_jobs {
+                    let handle = resume_handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let state = handle.state::<AppState>();
+                        let _ = run_local_job(handle.clone(), &state, job).await;
+                    });
+                }
             });
             Ok(())
         })
@@ -1924,6 +2229,7 @@ fn main() {
             delete_local_file,
             upload_local_file,
             download_local_file,
+            copy_local_file,
             preview_local_file
         ])
         .run(tauri::generate_context!())

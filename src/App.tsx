@@ -447,11 +447,11 @@ function GoogleAccountRow({ entry }: { entry: AccountQuota }) {
   </div>;
 }
 
-type TransferRecord = { id: string; name: string; direction: "upload" | "download"; provider: string; status: "queued" | "running" | "paused" | "completed" | "error" | "interrupted" | "cancelled"; transferred: number; total: number | null; speed_bps: number | null; error: string | null };
+type TransferRecord = { id: string; name: string; direction: "upload" | "download" | "copy"; provider: string; status: "queued" | "running" | "paused" | "completed" | "error" | "interrupted" | "cancelled"; transferred: number; total: number | null; speed_bps: number | null; error: string | null };
 
 function DesktopTransfers() {
   const [records, setRecords] = useState<TransferRecord[]>([]);
-  const [tab, setTab] = useState<"all" | "upload" | "download">("all");
+  const [tab, setTab] = useState<"all" | "upload" | "download" | "copy">("all");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [retryingId, setRetryingId] = useState("");
@@ -522,19 +522,19 @@ function DesktopTransfers() {
 
   return <PageFrame title="Transfers" toolbar={<button className="icon-button w-auto gap-2 px-3 disabled:cursor-not-allowed disabled:opacity-50" disabled={!hasFinished} onClick={() => void clearCompleted()}><Trash2 size={16} />Clear completed</button>}>
     <div className="mb-5 flex gap-6 border-b border-line text-sm">
-      {([["all", "All"], ["upload", "Uploads"], ["download", "Downloads"]] as const).map(([value, label]) => <button key={value} className={`pb-2 ${tab === value ? "border-b-2 border-blue-600 font-medium" : "text-slate-600 hover:text-ink"}`} onClick={() => setTab(value)}>{label}</button>)}
+      {([["all", "All"], ["upload", "Uploads"], ["download", "Downloads"], ["copy", "Copies"]] as const).map(([value, label]) => <button key={value} className={`pb-2 ${tab === value ? "border-b-2 border-blue-600 font-medium" : "text-slate-600 hover:text-ink"}`} onClick={() => setTab(value)}>{label}</button>)}
     </div>
     {error && <p className="mb-4 rounded-md bg-red-50 p-3 text-sm text-red-700">{error}</p>}
     {loading ? <div className="card p-8 text-center text-sm text-slate-600">Loading transfers...</div> : filtered.length === 0 ? <div className="card p-8 text-center text-sm text-slate-600">No transfers yet.</div> : <div className="overflow-auto"><table className="w-full min-w-[760px] text-sm"><thead><tr className="table-head"><th className="p-3">Name</th><th className="p-3">Direction</th><th className="p-3">Provider</th><th className="p-3">Progress</th><th className="p-3">Size</th><th className="p-3">Speed</th><th className="p-3">Status</th></tr></thead><tbody>{filtered.map(record => {
       const percent = record.total && record.total > 0 ? Math.min(100, Math.floor((record.transferred / record.total) * 100)) : null;
       return <tr className="table-row" key={record.id}>
-        <td className="p-3"><span className="flex items-center gap-2"><span className={`flex h-7 w-7 items-center justify-center rounded-md ${record.direction === "upload" ? "bg-blue-50 text-blue-600" : "bg-emerald-50 text-emerald-600"}`}>{record.direction === "upload" ? <ArrowUp size={16} /> : <ArrowDown size={16} />}</span><span className="min-w-0"><span className="block truncate font-medium">{record.name}</span>{record.error && <span className={`block text-xs ${record.status === "interrupted" || record.status === "cancelled" ? "text-amber-700" : "text-red-600"}`}>{record.error}</span>}</span></span></td>
-        <td className="p-3 text-xs">{record.direction === "upload" ? "Upload" : "Download"}</td>
+        <td className="p-3"><span className="flex items-center gap-2"><span className={`flex h-7 w-7 items-center justify-center rounded-md ${record.direction === "upload" ? "bg-blue-50 text-blue-600" : record.direction === "copy" ? "bg-slate-100 text-slate-700" : "bg-emerald-50 text-emerald-600"}`}>{record.direction === "upload" ? <ArrowUp size={16} /> : record.direction === "copy" ? <Copy size={16} /> : <ArrowDown size={16} />}</span><span className="min-w-0"><span className="block truncate font-medium">{record.name}</span>{record.error && <span className={`block text-xs ${record.status === "interrupted" || record.status === "cancelled" ? "text-amber-700" : "text-red-600"}`}>{record.error}</span>}</span></span></td>
+        <td className="p-3 text-xs">{record.direction === "upload" ? "Upload" : record.direction === "copy" ? "Copy" : "Download"}</td>
         <td className="p-3 text-xs">{record.provider}</td>
         <td className="p-3"><span className="flex items-center gap-2"><span className="h-1.5 w-16 overflow-hidden rounded bg-slate-200"><span className={`block h-full rounded ${record.status === "completed" ? "bg-emerald-500" : record.status === "error" ? "bg-red-500" : "bg-blue-500"} ${record.status === "running" && percent === null ? "animate-pulse" : ""}`} style={{ width: percent !== null ? `${percent}%` : "100%" }} /></span><small>{percent !== null ? `${percent}%` : record.status === "running" ? "..." : "-"}</small></span></td>
         <td className="p-3 text-xs">{record.total ? formatBytes(record.total) : record.transferred > 0 ? formatBytes(record.transferred) : "-"}</td>
         <td className="p-3 text-xs">{record.status === "running" && record.speed_bps ? `${formatBytes(record.speed_bps)}/s` : "-"}</td>
-        <td className="p-3 text-xs"><span className={`rounded px-1.5 py-0.5 text-xs ${record.status === "completed" ? "bg-emerald-100 text-emerald-700" : record.status === "error" ? "bg-red-100 text-red-700" : record.status === "interrupted" || record.status === "paused" ? "bg-amber-100 text-amber-700" : record.status === "cancelled" ? "bg-slate-100 text-slate-600" : "bg-blue-100 text-blue-700"}`}>{record.status === "completed" ? "Completed" : record.status === "error" ? "Error" : record.status === "interrupted" ? "Interrupted" : record.status === "paused" ? "Paused" : record.status === "cancelled" ? "Cancelled" : record.status === "queued" ? "Queued" : "Running"}</span>{record.status === "running" ? <><button className="ml-2 rounded border border-line px-2 py-0.5 text-xs hover:bg-slate-50 disabled:opacity-50" disabled={controlId === `pause_transfer:${record.id}`} onClick={() => void control("pause_transfer", record.id)}>Pause</button><button className="ml-1 rounded border border-line px-2 py-0.5 text-xs text-red-600 hover:bg-red-50 disabled:opacity-50" disabled={controlId === `cancel_transfer:${record.id}`} onClick={() => void control("cancel_transfer", record.id)}>Cancel</button></> : null}{record.status === "paused" ? <><button className="ml-2 rounded border border-line px-2 py-0.5 text-xs hover:bg-slate-50 disabled:opacity-50" disabled={controlId === `resume_transfer:${record.id}`} onClick={() => void control("resume_transfer", record.id)}>Resume</button><button className="ml-1 rounded border border-line px-2 py-0.5 text-xs text-red-600 hover:bg-red-50 disabled:opacity-50" disabled={controlId === `cancel_transfer:${record.id}`} onClick={() => void control("cancel_transfer", record.id)}>Cancel</button></> : null}{record.status === "error" || record.status === "interrupted" || record.status === "cancelled" ? <button className="ml-2 rounded border border-line px-2 py-0.5 text-xs hover:bg-slate-50 disabled:opacity-50" disabled={retryingId === record.id} onClick={() => void retry(record.id)}>{retryingId === record.id ? "Retrying..." : "Retry"}</button> : null}</td>
+        <td className="p-3 text-xs"><span className={`rounded px-1.5 py-0.5 text-xs ${record.status === "completed" ? "bg-emerald-100 text-emerald-700" : record.status === "error" ? "bg-red-100 text-red-700" : record.status === "interrupted" || record.status === "paused" ? "bg-amber-100 text-amber-700" : record.status === "cancelled" ? "bg-slate-100 text-slate-600" : "bg-blue-100 text-blue-700"}`}>{record.status === "completed" ? "Completed" : record.status === "error" ? "Error" : record.status === "interrupted" ? "Interrupted" : record.status === "paused" ? "Paused" : record.status === "cancelled" ? "Cancelled" : record.status === "queued" ? "Queued" : "Running"}</span>{record.status === "running" ? <>{record.provider !== "Local" && <button className="ml-2 rounded border border-line px-2 py-0.5 text-xs hover:bg-slate-50 disabled:opacity-50" disabled={controlId === `pause_transfer:${record.id}`} onClick={() => void control("pause_transfer", record.id)}>Pause</button>}<button className="ml-1 rounded border border-line px-2 py-0.5 text-xs text-red-600 hover:bg-red-50 disabled:opacity-50" disabled={controlId === `cancel_transfer:${record.id}`} onClick={() => void control("cancel_transfer", record.id)}>Cancel</button></> : null}{record.status === "paused" ? <>{record.provider !== "Local" && <button className="ml-2 rounded border border-line px-2 py-0.5 text-xs hover:bg-slate-50 disabled:opacity-50" disabled={controlId === `resume_transfer:${record.id}`} onClick={() => void control("resume_transfer", record.id)}>Resume</button>}<button className="ml-1 rounded border border-line px-2 py-0.5 text-xs text-red-600 hover:bg-red-50 disabled:opacity-50" disabled={controlId === `cancel_transfer:${record.id}`} onClick={() => void control("cancel_transfer", record.id)}>Cancel</button></> : null}{record.status === "error" || record.status === "interrupted" || record.status === "cancelled" ? <button className="ml-2 rounded border border-line px-2 py-0.5 text-xs hover:bg-slate-50 disabled:opacity-50" disabled={retryingId === record.id} onClick={() => void retry(record.id)}>{retryingId === record.id ? "Retrying..." : "Retry"}</button> : null}</td>
       </tr>;
     })}</tbody></table></div>}
     <div className="mt-4 flex flex-wrap justify-between gap-2 border-t border-line pt-4 text-xs text-slate-600"><span className="flex gap-2"><HardDrive size={16} />Queue: {records.length} items • {running} active</span><span>Pause/resume works in-session; retry resumes from checkpoint when available</span></div>
@@ -629,6 +629,7 @@ function LocalFiles({ onOpenSettings, source, onSourceChange }: { onOpenSettings
   const [creatingFolder, setCreatingFolder] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [downloading, setDownloading] = useState("");
+  const [copying, setCopying] = useState("");
   const [previewLoading, setPreviewLoading] = useState("");
   const [preview, setPreview] = useState<{ url: string; mime: string; name: string } | null>(null);
   const [renameTarget, setRenameTarget] = useState<LocalEntry | null>(null);
@@ -757,6 +758,21 @@ function LocalFiles({ onOpenSettings, source, onSourceChange }: { onOpenSettings
     }
   };
 
+  const copyEntry = async (entry: LocalEntry) => {
+    setCopying(entry.path);
+    setError("");
+    setNotice("");
+    try {
+      const copied = await invoke<LocalEntry>("copy_local_file", { path: entry.path });
+      setNotice(`Copied: ${copied.name}`);
+      await load(currentPath);
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setCopying("");
+    }
+  };
+
   const openPreview = async (entry: LocalEntry) => {
     const mime = previewMimeByName(entry.name);
     if (!mime || entry.is_directory) return;
@@ -811,7 +827,7 @@ function LocalFiles({ onOpenSettings, source, onSourceChange }: { onOpenSettings
 
   const visibleEntries = entries.filter(entry => entry.name.toLowerCase().includes(search.toLowerCase()));
   const selected = entries.find(entry => entry.path === selectedPath) ?? null;
-  const busy = uploading || downloading !== "" || previewLoading !== "";
+  const busy = uploading || downloading !== "" || copying !== "" || previewLoading !== "";
   const rootMissing = rootLoaded && localRoot !== null && !localRoot.configured;
 
   return <PageFrame title="Files" toolbar={<><label className="relative"><Search className="absolute left-3 top-2.5 h-4 w-4 text-slate-500" /><input value={search} onChange={event => setSearch(event.target.value)} aria-label="Search files" className="h-9 w-52 rounded-md border border-line bg-slate-50 pl-9 text-xs outline-none focus:border-blue-500" placeholder="Search files..." /></label><button className="icon-button" onClick={() => void load(currentPath)} title="Refresh" aria-label="Refresh files"><RefreshCw size={17} /></button><button className="icon-button w-auto gap-2 px-3 disabled:cursor-not-allowed disabled:opacity-50" disabled={busy || !localRoot?.configured} onClick={() => { setNewFolderOpen(true); setNewFolderName(""); }}><Folder size={17} />New folder</button><button className="primary-button disabled:cursor-not-allowed disabled:bg-slate-400" disabled={busy || !localRoot?.configured} onClick={() => void uploadFile()}><Upload size={17} />{uploading ? "Uploading..." : "Upload"}</button></>}>
@@ -852,6 +868,7 @@ function LocalFiles({ onOpenSettings, source, onSourceChange }: { onOpenSettings
           <dl className="mt-4 space-y-3 text-xs"><div><dt className="font-semibold">Location</dt><dd>Local</dd></div><div><dt className="font-semibold">Modified</dt><dd>{formatEpoch(selected.modified_at)}</dd></div><div><dt className="font-semibold">Size</dt><dd>{selected.is_directory ? "-" : formatBytes(selected.size)}</dd></div></dl>
           {!selected.is_directory && previewMimeByName(selected.name) && <button type="button" className="mt-4 flex w-full items-center justify-center gap-2 rounded-md border border-line px-3 py-2 text-sm hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50" disabled={busy} onClick={() => void openPreview(selected)}><Eye size={16} />{previewLoading === selected.path ? "Loading preview..." : "Preview"}</button>}
           {!selected.is_directory && <button type="button" className="primary-button mt-4 w-full disabled:cursor-not-allowed disabled:bg-slate-400" disabled={busy} onClick={() => void downloadEntry(selected)}><Download size={16} />{downloading === selected.path ? "Downloading..." : "Download"}</button>}
+          {!selected.is_directory && <button type="button" className="mt-2 flex w-full items-center justify-center gap-2 rounded-md border border-line px-3 py-2 text-sm hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50" disabled={busy} onClick={() => void copyEntry(selected)}><Copy size={16} />{copying === selected.path ? "Copying..." : "Duplicate"}</button>}
           <div className="mt-3 flex gap-2"><button type="button" className="flex flex-1 items-center justify-center gap-1.5 rounded-md border border-line px-2 py-1.5 text-xs hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50" disabled={busy} onClick={() => { setRenameTarget(selected); setRenameName(selected.name); }}><Pencil size={14} />Rename</button><button type="button" className="flex flex-1 items-center justify-center gap-1.5 rounded-md border border-line px-2 py-1.5 text-xs text-red-600 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50" disabled={busy} onClick={() => setDeleteTarget(selected)}><Trash2 size={14} />Delete</button></div>
         </> : <p className="p-3 text-xs text-slate-600">Select a file or folder to view details.</p>}
       </aside>
@@ -861,6 +878,7 @@ function LocalFiles({ onOpenSettings, source, onSourceChange }: { onOpenSettings
       <div className="fixed z-50 w-44 rounded-md border border-line bg-white py-1 text-sm shadow-lg" style={{ left: contextMenu.x, top: contextMenu.y }} onContextMenu={event => event.preventDefault()}>
         {!contextMenu.entry.is_directory && previewMimeByName(contextMenu.entry.name) && <button type="button" className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50" disabled={busy} onClick={() => { const entry = contextMenu.entry; setContextMenu(null); void openPreview(entry); }}><Eye size={15} />Preview</button>}
         {!contextMenu.entry.is_directory && <button type="button" className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50" disabled={busy} onClick={() => { const entry = contextMenu.entry; setContextMenu(null); void downloadEntry(entry); }}><Download size={15} />Download</button>}
+        {!contextMenu.entry.is_directory && <button type="button" className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50" disabled={busy} onClick={() => { const entry = contextMenu.entry; setContextMenu(null); void copyEntry(entry); }}><Copy size={15} />Duplicate</button>}
         <button type="button" className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50" disabled={busy} onClick={() => { const entry = contextMenu.entry; setContextMenu(null); setRenameTarget(entry); setRenameName(entry.name); }}><Pencil size={15} />Rename</button>
         <button type="button" className="flex w-full items-center gap-2 px-3 py-2 text-left text-red-600 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50" disabled={busy} onClick={() => { const entry = contextMenu.entry; setContextMenu(null); setDeleteTarget(entry); }}><Trash2 size={15} />Delete</button>
       </div>
