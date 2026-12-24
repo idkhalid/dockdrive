@@ -2335,7 +2335,10 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{google_mount_name, local_child_path, local_remote_path, TransferGate};
+    use super::{
+        google_mount_name, local_child_path, local_remote_path, transfer_event_from_row,
+        TransferGate, TransferRow,
+    };
     use std::sync::Arc;
 
     #[test]
@@ -2370,6 +2373,47 @@ mod tests {
         assert!(google_mount_name("account/with\\bad")
             .chars()
             .all(|character| { character.is_ascii_alphanumeric() || character == '-' }));
+    }
+
+    #[test]
+    fn transfer_rows_map_local_copy_and_legacy_google_events() {
+        let local = transfer_event_from_row(&TransferRow {
+            id: "copy-1".to_owned(),
+            account_id: "local".to_owned(),
+            parent_id: None,
+            direction: "copy".to_owned(),
+            provider: "local".to_owned(),
+            name: "hello.txt".to_owned(),
+            status: "queued".to_owned(),
+            transferred: 0,
+            total: Some(11),
+            speed_bps: None,
+            error: None,
+            file_id: None,
+            local_path: None,
+        });
+        assert_eq!(local.direction, "copy");
+        assert_eq!(local.provider, "Local");
+        assert_eq!(local.status, "queued");
+
+        let legacy = transfer_event_from_row(&TransferRow {
+            id: "google-1".to_owned(),
+            account_id: "account-1".to_owned(),
+            parent_id: Some("root".to_owned()),
+            direction: "upload".to_owned(),
+            provider: "Google Drive".to_owned(),
+            name: "report.pdf".to_owned(),
+            status: "running".to_owned(),
+            transferred: 5,
+            total: Some(42),
+            speed_bps: Some(3),
+            error: None,
+            file_id: None,
+            local_path: Some("C:\tmp\report.pdf".to_owned()),
+        });
+        assert_eq!(legacy.direction, "upload");
+        assert_eq!(legacy.provider, "Google Drive");
+        assert_eq!(legacy.status, "running");
     }
 
     #[test]

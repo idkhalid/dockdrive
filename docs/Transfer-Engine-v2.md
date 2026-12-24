@@ -223,3 +223,36 @@
 - Vault sessions created before the artifact table existed are not enumerated by keyring and rely on transfer-row/legacy cleanup paths.
 - Cleanup failures during startup are best-effort and not surfaced in UI.
 - Final integration/regression tests (Commit 8) remain.
+
+## Commit 8: Integration Tests and Regression Tests
+
+### Changes
+
+- Added `crates/core/tests/transfer_engine_integration.rs` using only public crate APIs and a real SQLite file:
+  - Interrupted download persisted as `running`, recovered after DB reopen with checkpoint preserved, resumed via HTTP Range against `LocalProvider`, checksum verified, destination finalized, final state persisted.
+  - Local upload and copy through scheduler + persistent `Database` store, verifying completed states, streamed SHA-256 checksums, and persisted job rows.
+  - Cache entries persist across DB reopen and stale cache TTL cleanup removes old entries/files.
+- Added `crates/providers/tests/provider_contract.rs` regression test proving a provider implementing only the existing required methods still compiles and gets the default `checksum() -> Ok(None)` and default capabilities.
+- Added a Tauri regression test for transfer event mapping of local `copy` + `queued` rows and legacy Google rows.
+
+### Verification
+
+- `cargo fmt --all -- --check`: passed
+- `cargo check --workspace --all-targets`: passed
+- `cargo test --workspace`: 77 passed (5 app + 39 core unit + 3 core integration + 29 providers unit + 1 provider integration), 0 failed
+- `cargo clippy --workspace --all-targets -- -D warnings`: passed
+- `npm run typecheck`: passed
+- `npm run lint`: passed
+- `npm run build`: passed
+
+### Remaining Limitations After Step 1 (Commits 1-8)
+
+- Google Drive upload/download still uses legacy Tauri orchestration rather than the generic `TransferJob` engine; local transfers are fully migrated.
+- Local uploads/copies restart from zero on retry; local download resume is checkpointed.
+- Local jobs support cancellation but not pause/resume; Google jobs keep in-session pause/resume.
+- Metadata cache API exists but folder listings/preview metadata are not cached yet; only local preview content is cached.
+- Cache quota is fixed (256 MiB) and content is plaintext until encryption lands; TLS/OS permissions are the only at-rest protections.
+- Windows cache permissions are best-effort; Unix modes 0700/0600 are applied.
+- Cleanup runs only at startup and is best-effort; vault sessions created before artifact tracking rely on legacy cleanup.
+- Live Google Drive checksum behavior depends on Drive returning `md5Checksum`; no live integration test was run.
+- Backoff next-attempt time is not persisted; crash during backoff leaves a retryable Failed job.
