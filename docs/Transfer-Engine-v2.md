@@ -301,3 +301,35 @@
 
 - Local upload/copy now performs an extra staging write and read; acceptable for resumability but slower for very large local copies.
 - Staging partials are still cleaned by the existing TTL cleanup when abandoned.
+
+## Step 1.1 (2): Google Drive on Generic Transfer Engine
+
+### Changes
+
+- `upload_google_file` and `download_google_file` now create persistent `TransferJob` rows and run through `TransferScheduler` (state machine, attempts, retry/backoff, cancellation, startup recovery).
+- Google uploads keep resumable session URLs in the OS vault under `upload:<transfer_id>`, register transfer artifacts, query existing sessions on retry, resume at the server offset, and restore the MD5 checksum reported by Drive.
+- Google downloads keep partial checkpoints under the app data `partials` directory, resume with HTTP Range, finalize through the existing atomic download helper, and keep the pause/resume gate behavior.
+- `retry_transfer` routes generic Google jobs back through the Google engine; startup auto-resume includes Google jobs; cancellation cancels both the gate and job token.
+- Legacy Google transfer rows still fall back to the existing legacy retry path.
+- Provider path fields hold the Drive folder/file identifier for these jobs (opaque provider reference), not a display path.
+
+### Verification
+
+- `cargo fmt --all -- --check`: passed
+- `cargo check --workspace --all-targets`: passed
+- `cargo test --workspace`: 79 passed, 0 failed
+- `cargo clippy --workspace --all-targets -- -D warnings`: passed
+- `npm run typecheck`: passed
+- `npm run lint`: passed
+
+### Follow-up Fixes
+
+- Local jobs now support pause/resume through `PauseToken` and `TransferScheduler::run_with_pause`; executor loops wait on the pause token while cancellation and pause resume cleanly. UI now exposes Pause/Resume for local jobs too.
+- Generic scheduler events compute `speed_bps` in `TauriJobObserver` from progress deltas.
+- Google copy is supported by `GoogleDriveClient::copy_file` and the Google scheduler executor; a `copy_google_file` command and Google file context-menu action were added.
+- All workspace tests pass: 81 passed (5 app + 42 core unit + 3 core integration + 30 providers unit + 1 provider integration), 0 failed.
+
+### Known Limitations
+
+- Google live network tests were not run here because no live OAuth credentials are available; validation covers compile, unit, integration, and static checks.
+- Google jobs use a Google-specific scheduler executor (still sharing scheduler, DB, retries, checkpoints, cancellation, and pause tokens) rather than the generic staging executor, to preserve resumable upload sessions and Drive IDs.

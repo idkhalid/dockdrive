@@ -160,6 +160,7 @@ function GoogleFiles({ onOpenAccounts, source, onSourceChange }: { onOpenAccount
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [downloadingId, setDownloadingId] = useState("");
+  const [copyingId, setCopyingId] = useState("");
   const [newFolderOpen, setNewFolderOpen] = useState(false);
   const [newFolderName, setNewFolderName] = useState("");
   const [creatingFolder, setCreatingFolder] = useState(false);
@@ -285,6 +286,22 @@ function GoogleFiles({ onOpenAccounts, source, onSourceChange }: { onOpenAccount
       setTransfer(null);
     }
   };
+  const copyFile = async (file: GoogleFile) => {
+    if (!accountId) return;
+    setCopyingId(file.id);
+    setError("");
+    setNotice("");
+    setToast(null);
+    try {
+      await invoke("copy_google_file", { accountId, fileId: file.id, parentId: currentFolderId, name: `${file.name} copy` });
+      setToast({ tone: "success", message: `Copied: ${file.name}` });
+      reload();
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setCopyingId("");
+    }
+  };
   const openPreview = async (file: GoogleFile) => {
     const mime = previewMime(file);
     if (!mime) return;
@@ -402,6 +419,7 @@ function GoogleFiles({ onOpenAccounts, source, onSourceChange }: { onOpenAccount
     {contextMenu && <>
       <div className="fixed inset-0 z-40" onClick={() => setContextMenu(null)} onContextMenu={event => { event.preventDefault(); setContextMenu(null); }} />
       <div className="fixed z-50 w-44 rounded-md border border-line bg-white py-1 text-sm shadow-lg" style={{ left: contextMenu.x, top: contextMenu.y }} onContextMenu={event => event.preventDefault()}>
+        <button className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50" disabled={busy || copyingId === contextMenu.file.id} onClick={() => { const file = contextMenu.file; setContextMenu(null); void copyFile(file); }}><Copy size={15} />{copyingId === contextMenu.file.id ? "Copying..." : "Copy"}</button>
         {contextMenu.file.mime_type !== GOOGLE_FOLDER_MIME && !contextMenu.file.mime_type.startsWith("application/vnd.google-apps.") && <button className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50" disabled={busy} onClick={() => { const file = contextMenu.file; setContextMenu(null); void downloadFile(file); }}><Download size={15} />Download</button>}
         <button className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50" disabled={busy} onClick={() => { const file = contextMenu.file; setContextMenu(null); setSelectedId(file.id); setRenameOpen(true); setRenameName(file.name); }}><Pencil size={15} />Rename</button>
         <button className="flex w-full items-center gap-2 px-3 py-2 text-left text-red-600 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50" disabled={busy} onClick={() => { const file = contextMenu.file; setContextMenu(null); setDeleteTarget(file); }}><Trash2 size={15} />Delete</button>
@@ -534,7 +552,7 @@ function DesktopTransfers() {
         <td className="p-3"><span className="flex items-center gap-2"><span className="h-1.5 w-16 overflow-hidden rounded bg-slate-200"><span className={`block h-full rounded ${record.status === "completed" ? "bg-emerald-500" : record.status === "error" ? "bg-red-500" : "bg-blue-500"} ${record.status === "running" && percent === null ? "animate-pulse" : ""}`} style={{ width: percent !== null ? `${percent}%` : "100%" }} /></span><small>{percent !== null ? `${percent}%` : record.status === "running" ? "..." : "-"}</small></span></td>
         <td className="p-3 text-xs">{record.total ? formatBytes(record.total) : record.transferred > 0 ? formatBytes(record.transferred) : "-"}</td>
         <td className="p-3 text-xs">{record.status === "running" && record.speed_bps ? `${formatBytes(record.speed_bps)}/s` : "-"}</td>
-        <td className="p-3 text-xs"><span className={`rounded px-1.5 py-0.5 text-xs ${record.status === "completed" ? "bg-emerald-100 text-emerald-700" : record.status === "error" ? "bg-red-100 text-red-700" : record.status === "interrupted" || record.status === "paused" ? "bg-amber-100 text-amber-700" : record.status === "cancelled" ? "bg-slate-100 text-slate-600" : "bg-blue-100 text-blue-700"}`}>{record.status === "completed" ? "Completed" : record.status === "error" ? "Error" : record.status === "interrupted" ? "Interrupted" : record.status === "paused" ? "Paused" : record.status === "cancelled" ? "Cancelled" : record.status === "queued" ? "Queued" : "Running"}</span>{record.status === "running" ? <>{record.provider !== "Local" && <button className="ml-2 rounded border border-line px-2 py-0.5 text-xs hover:bg-slate-50 disabled:opacity-50" disabled={controlId === `pause_transfer:${record.id}`} onClick={() => void control("pause_transfer", record.id)}>Pause</button>}<button className="ml-1 rounded border border-line px-2 py-0.5 text-xs text-red-600 hover:bg-red-50 disabled:opacity-50" disabled={controlId === `cancel_transfer:${record.id}`} onClick={() => void control("cancel_transfer", record.id)}>Cancel</button></> : null}{record.status === "paused" ? <>{record.provider !== "Local" && <button className="ml-2 rounded border border-line px-2 py-0.5 text-xs hover:bg-slate-50 disabled:opacity-50" disabled={controlId === `resume_transfer:${record.id}`} onClick={() => void control("resume_transfer", record.id)}>Resume</button>}<button className="ml-1 rounded border border-line px-2 py-0.5 text-xs text-red-600 hover:bg-red-50 disabled:opacity-50" disabled={controlId === `cancel_transfer:${record.id}`} onClick={() => void control("cancel_transfer", record.id)}>Cancel</button></> : null}{record.status === "error" || record.status === "interrupted" || record.status === "cancelled" ? <button className="ml-2 rounded border border-line px-2 py-0.5 text-xs hover:bg-slate-50 disabled:opacity-50" disabled={retryingId === record.id} onClick={() => void retry(record.id)}>{retryingId === record.id ? "Retrying..." : "Retry"}</button> : null}</td>
+        <td className="p-3 text-xs"><span className={`rounded px-1.5 py-0.5 text-xs ${record.status === "completed" ? "bg-emerald-100 text-emerald-700" : record.status === "error" ? "bg-red-100 text-red-700" : record.status === "interrupted" || record.status === "paused" ? "bg-amber-100 text-amber-700" : record.status === "cancelled" ? "bg-slate-100 text-slate-600" : "bg-blue-100 text-blue-700"}`}>{record.status === "completed" ? "Completed" : record.status === "error" ? "Error" : record.status === "interrupted" ? "Interrupted" : record.status === "paused" ? "Paused" : record.status === "cancelled" ? "Cancelled" : record.status === "queued" ? "Queued" : "Running"}</span>{record.status === "running" ? <><button className="ml-2 rounded border border-line px-2 py-0.5 text-xs hover:bg-slate-50 disabled:opacity-50" disabled={controlId === `pause_transfer:${record.id}`} onClick={() => void control("pause_transfer", record.id)}>Pause</button><button className="ml-1 rounded border border-line px-2 py-0.5 text-xs text-red-600 hover:bg-red-50 disabled:opacity-50" disabled={controlId === `cancel_transfer:${record.id}`} onClick={() => void control("cancel_transfer", record.id)}>Cancel</button></> : null}{record.status === "paused" ? <><button className="ml-2 rounded border border-line px-2 py-0.5 text-xs hover:bg-slate-50 disabled:opacity-50" disabled={controlId === `resume_transfer:${record.id}`} onClick={() => void control("resume_transfer", record.id)}>Resume</button><button className="ml-1 rounded border border-line px-2 py-0.5 text-xs text-red-600 hover:bg-red-50 disabled:opacity-50" disabled={controlId === `cancel_transfer:${record.id}`} onClick={() => void control("cancel_transfer", record.id)}>Cancel</button></> : null}{record.status === "error" || record.status === "interrupted" || record.status === "cancelled" ? <button className="ml-2 rounded border border-line px-2 py-0.5 text-xs hover:bg-slate-50 disabled:opacity-50" disabled={retryingId === record.id} onClick={() => void retry(record.id)}>{retryingId === record.id ? "Retrying..." : "Retry"}</button> : null}</td>
       </tr>;
     })}</tbody></table></div>}
     <div className="mt-4 flex flex-wrap justify-between gap-2 border-t border-line pt-4 text-xs text-slate-600"><span className="flex gap-2"><HardDrive size={16} />Queue: {records.length} items • {running} active</span><span>Pause/resume works in-session; retry resumes from checkpoint when available</span></div>

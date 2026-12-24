@@ -1,6 +1,7 @@
 use dockdrive_core::{
     cache::{CacheManager, CacheScope, DEFAULT_CACHE_QUOTA_BYTES},
     db::{Account, Database, TransferArtifact, TransferRow},
+    transfer::scheduler::{JobFailure, PauseToken},
     transfer::{
         cleanup_transfer_artifacts, execute_job, finalize_partial_download, partial_path,
         resume_offset, unix_micros, CancelToken, CleanupPolicy, ConcurrencyLimits, RetryPolicy,
@@ -20,7 +21,7 @@ use dockdrive_providers::{
         oauth::{revoke_refresh_token, GoogleOAuthFlow},
     },
     local::LocalProvider,
-    Entry, ProviderError, RemotePath, StorageProvider,
+    Checksum, Entry, ProviderError, RemotePath, StorageProvider,
 };
 use std::{
     collections::HashMap,
@@ -114,6 +115,7 @@ struct AppState {
     transfers: Arc<Mutex<Vec<TransferProgressEvent>>>,
     controls: Arc<Mutex<HashMap<String, Arc<TransferGate>>>>,
     job_cancellations: Arc<Mutex<HashMap<String, CancelToken>>>,
+    job_pauses: Arc<Mutex<HashMap<String, PauseToken>>>,
     scheduler: Arc<TransferScheduler>,
     cache: Arc<CacheManager>,
     webdav: Arc<Mutex<Option<RunningServer>>>,
@@ -135,9 +137,16 @@ impl TransferJobStore for DatabaseJobStore {
     }
 }
 
+struct SpeedSample {
+    at: Instant,
+    transferred: u64,
+    speed_bps: Option<u64>,
+}
+
 struct TauriJobObserver {
     app: AppHandle,
     transfers: Arc<Mutex<Vec<TransferProgressEvent>>>,
+    speeds: Mutex<HashMap<String, SpeedSample>>,
 }
 
 fn job_provider_label(job: &TransferJob) -> &'static str {
@@ -172,7 +181,42 @@ fn job_progress_event(job: &TransferJob) -> TransferProgressEvent {
 
 impl TransferJobObserver for TauriJobObserver {
     fn on_job(&self, job: &TransferJob) {
-        let event = job_progress_event(job);
+        let mut event = job_progress_event(job);
+        let speed_bps = if job.status == TransferStatus::Running {
+            let now = Instant::now();
+            let Ok(mut speeds) = self.speeds.lock() else {
+                return;
+            };
+            match speeds.get_mut(&job.id) {
+                Some(sample) => {
+                    let elapsed = now.duration_since(sample.at).as_secs_f64();
+                    if elapsed >= 0.25 {
+                        let delta = job.transferred.saturating_sub(sample.transferred);
+                        sample.speed_bps = (delta > 0).then(|| (delta as f64 / elapsed) as u64);
+                        sample.at = now;
+                        sample.transferred = job.transferred;
+                    }
+                    sample.speed_bps
+                }
+                None => {
+                    speeds.insert(
+                        job.id.clone(),
+                        SpeedSample {
+                            at: now,
+                            transferred: job.transferred,
+                            speed_bps: None,
+                        },
+                    );
+                    None
+                }
+            }
+        } else {
+            if let Ok(mut speeds) = self.speeds.lock() {
+                speeds.remove(&job.id);
+            }
+            None
+        };
+        event.speed_bps = speed_bps;
         if let Ok(mut list) = self.transfers.lock() {
             if let Some(record) = list.iter_mut().find(|record| record.id == event.id) {
                 *record = event.clone();
@@ -531,6 +575,28 @@ fn is_local_job(job: &TransferJob) -> bool {
     source_local && destination_local
 }
 
+fn is_google_job(job: &TransferJob) -> bool {
+    [&job.source, &job.destination].iter().any(|location| {
+        matches!(
+            location,
+            TransferLocation::Provider { provider, .. } if provider == "google_drive"
+        )
+    })
+}
+
+fn job_google_account(job: &TransferJob) -> Option<String> {
+    [&job.source, &job.destination]
+        .into_iter()
+        .find_map(|location| match location {
+            TransferLocation::Provider {
+                provider,
+                account_id,
+                ..
+            } if provider == "google_drive" => Some(account_id.clone()),
+            _ => None,
+        })
+}
+
 fn require_completed(job: TransferJob) -> Result<TransferJob, String> {
     if job.status == TransferStatus::Completed {
         Ok(job)
@@ -556,7 +622,379 @@ async fn run_local_job(
     fs::create_dir_all(&checkpoint_dir)
         .map_err(|_| "Download checkpoint folder could not be created".to_owned())?;
     let cancel = CancelToken::new();
+    let paused = PauseToken::new();
     let job_id = job.id.clone();
+    state
+        .job_cancellations
+        .lock()
+        .map_err(|_| "Transfer controls are unavailable".to_owned())?
+        .insert(job_id.clone(), cancel.clone());
+    state
+        .job_pauses
+        .lock()
+        .map_err(|_| "Transfer controls are unavailable".to_owned())?
+        .insert(job_id.clone(), paused.clone());
+    let scheduler = Arc::clone(&state.scheduler);
+    let store: Arc<dyn TransferJobStore> = Arc::new(DatabaseJobStore {
+        database: Arc::clone(&state.database),
+    });
+    let result = scheduler
+        .run_with_pause(job, cancel, paused, store, move |snapshot, control| {
+            let provider = Arc::clone(&provider);
+            let checkpoint_dir = checkpoint_dir.clone();
+            async move { execute_job(&snapshot, &control, provider, &checkpoint_dir).await }
+        })
+        .await;
+    if let Ok(mut callbacks) = state.job_cancellations.lock() {
+        callbacks.remove(&job_id);
+    }
+    if let Ok(mut pauses) = state.job_pauses.lock() {
+        pauses.remove(&job_id);
+    }
+    result.map_err(|error| error.to_string())
+}
+
+fn map_google_job_failure(
+    error: GoogleDriveError,
+    control: &dockdrive_core::transfer::scheduler::JobControl,
+    upload: bool,
+) -> JobFailure {
+    if control.is_cancelled() {
+        return JobFailure::Cancelled;
+    }
+    let cancelled = matches!(error, GoogleDriveError::Cancelled);
+    let permanent = matches!(
+        error,
+        GoogleDriveError::InvalidId | GoogleDriveError::InvalidName | GoogleDriveError::Integrity
+    );
+    if cancelled {
+        return JobFailure::Cancelled;
+    }
+    let message = if upload {
+        map_google_upload_error(error)
+    } else if matches!(error, GoogleDriveError::InvalidId) {
+        "File identifier is invalid".to_owned()
+    } else {
+        map_google_download_error(error)
+    };
+    if permanent {
+        JobFailure::Permanent(message)
+    } else {
+        JobFailure::Retryable(message)
+    }
+}
+
+fn execute_google_upload_blocking(
+    client: GoogleDriveClient,
+    job: &TransferJob,
+    control: &dockdrive_core::transfer::scheduler::JobControl,
+    gate: &Arc<TransferGate>,
+    database: &Arc<Mutex<Database>>,
+    result_slot: &Arc<Mutex<Option<DriveFile>>>,
+) -> Result<(), JobFailure> {
+    let (TransferLocation::LocalFile(source), TransferLocation::Provider { path, .. }) =
+        (&job.source, &job.destination)
+    else {
+        return Err(JobFailure::Permanent(
+            "Upload requires a local file and provider destination".to_owned(),
+        ));
+    };
+    let metadata = fs::metadata(source)
+        .map_err(|_| JobFailure::Permanent("Upload source file is unavailable".to_owned()))?;
+    if !metadata.is_file() {
+        return Err(JobFailure::Permanent(
+            "Upload source is not a file".to_owned(),
+        ));
+    }
+    let size = metadata.len();
+    let parent_id = if path.is_root() {
+        None
+    } else {
+        Some(path.as_str().to_owned())
+    };
+    let session_id = upload_session_id(&job.id)
+        .map_err(|_| JobFailure::Permanent("Transfer identifier is invalid".to_owned()))?;
+    let vault = KeyringVault;
+    let source_changed = job.total.is_some_and(|known| known != size);
+    if source_changed {
+        let _ = vault.remove(&session_id);
+    }
+    let existing = if source_changed {
+        None
+    } else {
+        match vault.load(&session_id) {
+            Ok(session) => Some(session),
+            Err(VaultError::NotFound) => None,
+            Err(_) => {
+                return Err(JobFailure::Retryable(
+                    "Credential vault is locked or unavailable".to_owned(),
+                ))
+            }
+        }
+    };
+    let mut offset = 0;
+    let session_url = if let Some(session_url) = existing {
+        match client.query_upload(&session_url, size) {
+            Ok(UploadCheck::Complete(file)) => {
+                let _ = vault.remove(&session_id);
+                if let Ok(database) = database.lock() {
+                    let _ = database.delete_transfer_artifact(&job.id, UPLOAD_SESSION_KIND);
+                }
+                if let Some(md5) = file.md5_checksum.clone() {
+                    control.set_checksum(Some(Checksum::new("md5", md5)));
+                }
+                control.set_checkpoint(None, None);
+                control.report_progress(size, Some(size));
+                if let Ok(mut slot) = result_slot.lock() {
+                    *slot = Some(file);
+                }
+                return Ok(());
+            }
+            Ok(UploadCheck::Incomplete {
+                offset: existing_offset,
+            }) => {
+                offset = existing_offset;
+                session_url
+            }
+            Ok(UploadCheck::Expired) => {
+                let _ = vault.remove(&session_id);
+                let session = client
+                    .create_upload_session(parent_id.as_deref(), &job.name, size)
+                    .map_err(|error| map_google_job_failure(error, control, true))?;
+                vault.store(&session_id, &session).map_err(|_| {
+                    JobFailure::Retryable(
+                        "Google Drive upload session could not be stored".to_owned(),
+                    )
+                })?;
+                register_upload_artifact(database, &job.id, &session_id)
+                    .map_err(|error| JobFailure::Retryable(map_google_upload_error(error)))?;
+                session
+            }
+            Err(error) => return Err(map_google_job_failure(error, control, true)),
+        }
+    } else {
+        let session = client
+            .create_upload_session(parent_id.as_deref(), &job.name, size)
+            .map_err(|error| map_google_job_failure(error, control, true))?;
+        vault.store(&session_id, &session).map_err(|_| {
+            JobFailure::Retryable("Google Drive upload session could not be stored".to_owned())
+        })?;
+        register_upload_artifact(database, &job.id, &session_id)
+            .map_err(|error| JobFailure::Retryable(map_google_upload_error(error)))?;
+        session
+    };
+    control.report_progress(offset, Some(size));
+    control.set_checkpoint(None, Some(session_id.as_str().to_owned()));
+    let progress_control = control.clone();
+    let on_progress = move |transferred: u64| {
+        progress_control.report_progress(transferred, Some(size));
+    };
+    let read_gate = Arc::clone(gate);
+    let read_cancel = control.cancel_token();
+    let before_read = move || {
+        read_gate.wait().map_err(|_| ())?;
+        if read_cancel.is_cancelled() {
+            Err(())
+        } else {
+            Ok(())
+        }
+    };
+    match client.upload_to_session(
+        &session_url,
+        source,
+        &job.name,
+        size,
+        offset,
+        on_progress,
+        before_read,
+    ) {
+        Ok(file) => {
+            let _ = vault.remove(&session_id);
+            if let Ok(database) = database.lock() {
+                let _ = database.delete_transfer_artifact(&job.id, UPLOAD_SESSION_KIND);
+            }
+            if let Some(md5) = file.md5_checksum.clone() {
+                control.set_checksum(Some(Checksum::new("md5", md5)));
+            }
+            control.set_checkpoint(None, None);
+            control.report_progress(size, Some(size));
+            if let Ok(mut slot) = result_slot.lock() {
+                *slot = Some(file);
+            }
+            Ok(())
+        }
+        Err(error) => Err(map_google_job_failure(error, control, true)),
+    }
+}
+
+fn execute_google_copy_blocking(
+    client: GoogleDriveClient,
+    job: &TransferJob,
+    control: &dockdrive_core::transfer::scheduler::JobControl,
+) -> Result<(), JobFailure> {
+    let (
+        TransferLocation::Provider { path: file_id, .. },
+        TransferLocation::Provider {
+            path: parent_id, ..
+        },
+    ) = (&job.source, &job.destination)
+    else {
+        return Err(JobFailure::Permanent(
+            "Copy requires a Google Drive source and destination".to_owned(),
+        ));
+    };
+    let parent = if parent_id.is_root() {
+        None
+    } else {
+        Some(parent_id.as_str())
+    };
+    let file = client
+        .copy_file(file_id.as_str(), parent, &job.name)
+        .map_err(|error| {
+            if control.is_cancelled() {
+                return JobFailure::Cancelled;
+            }
+            match error {
+                GoogleDriveError::InvalidId => {
+                    JobFailure::Permanent("File identifier is invalid".to_owned())
+                }
+                GoogleDriveError::InvalidName => {
+                    JobFailure::Permanent("File name is invalid".to_owned())
+                }
+                GoogleDriveError::Integrity => {
+                    JobFailure::Permanent("Transfer integrity check failed".to_owned())
+                }
+                GoogleDriveError::Cancelled => JobFailure::Cancelled,
+                _ => JobFailure::Retryable("Google Drive copy failed".to_owned()),
+            }
+        })?;
+    if let Some(md5) = file.md5_checksum.clone() {
+        control.set_checksum(Some(Checksum::new("md5", md5)));
+    }
+    let size = file.size.or(job.total);
+    if let Some(size) = size {
+        control.report_progress(size, Some(size));
+    }
+    Ok(())
+}
+
+fn execute_google_download_blocking(
+    client: GoogleDriveClient,
+    job: &TransferJob,
+    control: &dockdrive_core::transfer::scheduler::JobControl,
+    gate: &Arc<TransferGate>,
+    checkpoint_dir: &std::path::Path,
+) -> Result<(), JobFailure> {
+    let (
+        TransferLocation::Provider { path: file_id, .. },
+        TransferLocation::Downloads {
+            directory,
+            file_name,
+        },
+    ) = (&job.source, &job.destination)
+    else {
+        return Err(JobFailure::Permanent(
+            "Download requires a Google Drive file and downloads destination".to_owned(),
+        ));
+    };
+    let partial = partial_path(checkpoint_dir, &job.id)
+        .map_err(|_| JobFailure::Permanent("Transfer identifier is invalid".to_owned()))?;
+    let size = job.total;
+    let resume_from = resume_offset(&partial, size, true);
+    let skip_download = resume_from > 0 && size.is_some_and(|total| resume_from == total);
+    control.report_progress(resume_from, size);
+    control.set_checkpoint(Some(partial.clone()), None);
+    let progress_control = control.clone();
+    let on_progress = move |transferred: u64, content_length: Option<u64>| {
+        progress_control.report_progress(transferred, content_length.or(size));
+    };
+    let download_gate = Arc::clone(gate);
+    let download_cancel = control.cancel_token();
+    let check_control = move || -> Result<(), GoogleDriveError> {
+        download_gate
+            .wait()
+            .map_err(|_| GoogleDriveError::Cancelled)?;
+        if download_cancel.is_cancelled() {
+            Err(GoogleDriveError::Cancelled)
+        } else {
+            Ok(())
+        }
+    };
+    if !skip_download {
+        let mut writer = if resume_from > 0 {
+            fs::OpenOptions::new().append(true).open(&partial)
+        } else {
+            fs::File::create(&partial)
+        }
+        .map_err(|_| {
+            JobFailure::Retryable("Download checkpoint could not be written".to_owned())
+        })?;
+        match client.download_file_range(
+            file_id.as_str(),
+            &mut writer,
+            resume_from,
+            size,
+            on_progress,
+            check_control,
+        ) {
+            Ok(_) => {
+                writer.sync_all().map_err(|_| {
+                    JobFailure::Retryable("Download checkpoint could not be written".to_owned())
+                })?;
+            }
+            Err(error) => {
+                let _ = writer.sync_all();
+                drop(writer);
+                if matches!(error, GoogleDriveError::Integrity) {
+                    let _ = fs::remove_file(&partial);
+                }
+                return Err(map_google_job_failure(error, control, false));
+            }
+        }
+        drop(writer);
+    }
+    let saved =
+        finalize_partial_download(&partial, directory, file_name).map_err(|error| match error {
+            TransferError::Io(_) => {
+                JobFailure::Retryable("Downloads folder could not be written".to_owned())
+            }
+            TransferError::Write(_) => {
+                JobFailure::Retryable("Google Drive download failed".to_owned())
+            }
+        })?;
+    control.set_destination(TransferLocation::Downloads {
+        directory: directory.clone(),
+        file_name: saved.file_name,
+    });
+    control.set_checkpoint(None, None);
+    control.report_progress(saved.size, Some(saved.size));
+    Ok(())
+}
+
+async fn run_google_job(
+    app: AppHandle,
+    state: &AppState,
+    job: TransferJob,
+    result_slot: Option<Arc<Mutex<Option<DriveFile>>>>,
+) -> Result<TransferJob, String> {
+    let account_id = job_google_account(&job)
+        .ok_or_else(|| "Google Drive account is missing from transfer".to_owned())?;
+    let client = google_client(state, &account_id)?;
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|_| "Transfer checkpoint folder is unavailable".to_owned())?;
+    let checkpoint_dir = data_dir.join("partials");
+    fs::create_dir_all(&checkpoint_dir)
+        .map_err(|_| "Transfer checkpoint folder could not be created".to_owned())?;
+    let gate = Arc::new(TransferGate::new());
+    let cancel = CancelToken::new();
+    let job_id = job.id.clone();
+    state
+        .controls
+        .lock()
+        .map_err(|_| "Transfer controls are unavailable".to_owned())?
+        .insert(job_id.clone(), Arc::clone(&gate));
     state
         .job_cancellations
         .lock()
@@ -566,13 +1004,41 @@ async fn run_local_job(
     let store: Arc<dyn TransferJobStore> = Arc::new(DatabaseJobStore {
         database: Arc::clone(&state.database),
     });
+    let database = Arc::clone(&state.database);
+    let slot = result_slot.unwrap_or_else(|| Arc::new(Mutex::new(None)));
     let result = scheduler
         .run(job, cancel, store, move |snapshot, control| {
-            let provider = Arc::clone(&provider);
+            let client = client.clone();
+            let gate = Arc::clone(&gate);
+            let database = Arc::clone(&database);
             let checkpoint_dir = checkpoint_dir.clone();
-            async move { execute_job(&snapshot, &control, provider, &checkpoint_dir).await }
+            let slot = Arc::clone(&slot);
+            async move {
+                tauri::async_runtime::spawn_blocking(move || match snapshot.operation {
+                    TransferOperation::Upload => execute_google_upload_blocking(
+                        client, &snapshot, &control, &gate, &database, &slot,
+                    ),
+                    TransferOperation::Download => execute_google_download_blocking(
+                        client,
+                        &snapshot,
+                        &control,
+                        &gate,
+                        &checkpoint_dir,
+                    ),
+                    TransferOperation::Copy => {
+                        execute_google_copy_blocking(client, &snapshot, &control)
+                    }
+                })
+                .await
+                .map_err(|_| {
+                    JobFailure::Retryable("Google Drive transfer worker failed".to_owned())
+                })?
+            }
         })
         .await;
+    if let Ok(mut controls) = state.controls.lock() {
+        controls.remove(&job_id);
+    }
     if let Ok(mut callbacks) = state.job_cancellations.lock() {
         callbacks.remove(&job_id);
     }
@@ -934,8 +1400,38 @@ async fn upload_google_file(
         .and_then(|name| name.to_str())
         .ok_or_else(|| "Selected file name is invalid".to_owned())?
         .to_owned();
-    let file = run_upload(app, &state, account_id, parent_id, path, file_name, None, 0).await?;
-    Ok(Some(file))
+    let metadata = fs::metadata(&path).map_err(|_| "Selected file could not be read".to_owned())?;
+    if !metadata.is_file() {
+        return Err("Selected item is not a file".to_owned());
+    }
+    let parent_ref = parent_id.unwrap_or_else(|| "root".to_owned());
+    let destination = TransferLocation::Provider {
+        provider: "google_drive".to_owned(),
+        account_id,
+        path: RemotePath::parse(&parent_ref).map_err(|_| "Upload folder is invalid".to_owned())?,
+    };
+    let mut job = TransferJob::new(
+        Uuid::new_v4().to_string(),
+        file_name,
+        TransferOperation::Upload,
+        TransferLocation::LocalFile(path),
+        destination,
+    )
+    .map_err(|error| error.to_string())?;
+    job.total = Some(metadata.len());
+    let slot = Arc::new(Mutex::new(None));
+    let completed =
+        require_completed(run_google_job(app, &state, job, Some(Arc::clone(&slot))).await?)?;
+    if let Some(file) = slot.lock().ok().and_then(|slot| slot.clone()) {
+        return Ok(Some(drive_file_response(file)));
+    }
+    Ok(Some(DriveFileResponse {
+        id: String::new(),
+        name: completed.name,
+        mime_type: "application/octet-stream".to_owned(),
+        size: completed.total,
+        modified_time: None,
+    }))
 }
 
 fn register_upload_artifact(
@@ -1197,7 +1693,68 @@ async fn download_google_file(
     file_name: String,
     size: Option<u64>,
 ) -> Result<DownloadResponse, String> {
-    run_download(app, &state, account_id, file_id, file_name, size, None).await
+    let directory = app
+        .path()
+        .download_dir()
+        .map_err(|_| "Downloads folder is unavailable".to_owned())?;
+    let mut job = TransferJob::new(
+        Uuid::new_v4().to_string(),
+        file_name.clone(),
+        TransferOperation::Download,
+        TransferLocation::Provider {
+            provider: "google_drive".to_owned(),
+            account_id,
+            path: RemotePath::parse(&file_id)
+                .map_err(|_| "File identifier is invalid".to_owned())?,
+        },
+        TransferLocation::Downloads {
+            directory,
+            file_name,
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    job.total = size;
+    let completed = require_completed(run_google_job(app, &state, job, None).await?)?;
+    let file_name = match completed.destination {
+        TransferLocation::Downloads { file_name, .. } => file_name,
+        _ => completed.name.clone(),
+    };
+    Ok(DownloadResponse {
+        file_name,
+        size: completed.total.unwrap_or(completed.transferred),
+    })
+}
+
+#[tauri::command]
+async fn copy_google_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    account_id: String,
+    file_id: String,
+    parent_id: Option<String>,
+    name: String,
+) -> Result<(), String> {
+    let parent_ref = parent_id.unwrap_or_else(|| "root".to_owned());
+    let job = TransferJob::new(
+        Uuid::new_v4().to_string(),
+        name,
+        TransferOperation::Copy,
+        TransferLocation::Provider {
+            provider: "google_drive".to_owned(),
+            account_id: account_id.clone(),
+            path: RemotePath::parse(&file_id)
+                .map_err(|_| "File identifier is invalid".to_owned())?,
+        },
+        TransferLocation::Provider {
+            provider: "google_drive".to_owned(),
+            account_id,
+            path: RemotePath::parse(&parent_ref)
+                .map_err(|_| "Destination folder is invalid".to_owned())?,
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    let _ = require_completed(run_google_job(app, &state, job, None).await?)?;
+    Ok(())
 }
 
 fn map_google_download_error(error: GoogleDriveError) -> String {
@@ -1366,6 +1923,15 @@ fn pause_transfer(
     state: State<'_, AppState>,
     transfer_id: String,
 ) -> Result<(), String> {
+    let job_pause = state
+        .job_pauses
+        .lock()
+        .ok()
+        .and_then(|pauses| pauses.get(&transfer_id).cloned());
+    if let Some(pause) = job_pause {
+        pause.pause();
+        return set_transfer_status(&state, &app, &transfer_id, "paused", None);
+    }
     let gate = state
         .controls
         .lock()
@@ -1383,6 +1949,15 @@ fn resume_transfer(
     state: State<'_, AppState>,
     transfer_id: String,
 ) -> Result<(), String> {
+    let job_pause = state
+        .job_pauses
+        .lock()
+        .ok()
+        .and_then(|pauses| pauses.get(&transfer_id).cloned());
+    if let Some(pause) = job_pause {
+        pause.resume();
+        return set_transfer_status(&state, &app, &transfer_id, "running", None);
+    }
     let gate = state
         .controls
         .lock()
@@ -1402,6 +1977,11 @@ fn cancel_transfer(state: State<'_, AppState>, transfer_id: String) -> Result<()
         .ok()
         .and_then(|callbacks| callbacks.get(&transfer_id).cloned());
     if let Some(cancel) = job_cancel {
+        if let Ok(controls) = state.controls.lock() {
+            if let Some(gate) = controls.get(&transfer_id) {
+                gate.cancel();
+            }
+        }
         cancel.cancel();
         return Ok(());
     }
@@ -1446,8 +2026,15 @@ async fn retry_transfer(
         if job.status == TransferStatus::Completed {
             return Err("Completed transfers cannot be retried".to_owned());
         }
+        if is_google_job(&job) {
+            let _ = require_completed(run_google_job(app, &state, job, None).await?)?;
+            return Ok(());
+        }
         if !is_local_job(&job) {
-            return Err("Only local transfers can be retried by this engine path".to_owned());
+            return Err(
+                "Only local and Google Drive transfers can be retried by this engine path"
+                    .to_owned(),
+            );
         }
         let _ = require_completed(run_local_job(app, &state, job).await?)?;
         return Ok(());
@@ -2239,7 +2826,7 @@ fn main() {
                     ) || (job.status == TransferStatus::Failed
                         && job.next_attempt_at.is_some()
                         && job.attempts < TRANSFER_MAX_ATTEMPTS))
-                        && is_local_job(job)
+                        && (is_local_job(job) || is_google_job(job))
                 })
                 .collect::<Vec<_>>();
             let initial_transfers = database
@@ -2275,6 +2862,7 @@ fn main() {
                 .with_observer(Arc::new(TauriJobObserver {
                     app: app.handle().clone(),
                     transfers: Arc::clone(&transfers),
+                    speeds: Mutex::new(HashMap::new()),
                 })),
             );
             app.manage(AppState {
@@ -2282,6 +2870,7 @@ fn main() {
                 transfers,
                 controls: Arc::new(Mutex::new(HashMap::new())),
                 job_cancellations: Arc::new(Mutex::new(HashMap::new())),
+                job_pauses: Arc::new(Mutex::new(HashMap::new())),
                 scheduler,
                 cache,
                 webdav: Arc::new(Mutex::new(None)),
@@ -2292,7 +2881,11 @@ fn main() {
                     let handle = resume_handle.clone();
                     tauri::async_runtime::spawn(async move {
                         let state = handle.state::<AppState>();
-                        let _ = run_local_job(handle.clone(), &state, job).await;
+                        if is_google_job(&job) {
+                            let _ = run_google_job(handle.clone(), &state, job, None).await;
+                        } else {
+                            let _ = run_local_job(handle.clone(), &state, job).await;
+                        }
                     });
                 }
             });
@@ -2309,6 +2902,7 @@ fn main() {
             trash_google_file,
             upload_google_file,
             download_google_file,
+            copy_google_file,
             preview_google_file,
             retry_transfer,
             pause_transfer,

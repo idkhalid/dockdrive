@@ -46,6 +46,57 @@ impl CancelToken {
     }
 }
 
+#[derive(Clone, Default)]
+pub struct PauseToken {
+    paused: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl PauseToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn pause(&self) {
+        self.paused.store(true, Ordering::SeqCst);
+    }
+
+    pub fn resume(&self) {
+        if self.paused.swap(false, Ordering::SeqCst) {
+            self.notify.notify_waiters();
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    pub async fn paused(&self) {
+        loop {
+            if !self.is_paused() {
+                return;
+            }
+            let notified = self.notify.notified();
+            if !self.is_paused() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+async fn wait_while_paused(paused: &PauseToken, cancel: &CancelToken) {
+    loop {
+        if !paused.is_paused() {
+            return;
+        }
+        tokio::select! {
+            _ = paused.paused() => {}
+            _ = cancel.cancelled() => return,
+        }
+    }
+}
+
 pub trait Jitter: Send {
     fn fraction(&mut self) -> f64;
 }
@@ -204,6 +255,7 @@ pub enum SchedulerError {
 #[derive(Clone)]
 pub struct JobControl {
     cancel: CancelToken,
+    paused: PauseToken,
     job: Arc<Mutex<TransferJob>>,
     store: Arc<dyn TransferJobStore>,
     observer: Option<Arc<dyn TransferJobObserver>>,
@@ -218,6 +270,18 @@ impl JobControl {
 
     pub fn is_cancelled(&self) -> bool {
         self.cancel.is_cancelled()
+    }
+
+    pub async fn wait_if_paused(&self) {
+        loop {
+            if !self.paused.is_paused() {
+                return;
+            }
+            tokio::select! {
+                _ = self.paused.paused() => {}
+                _ = self.cancel.cancelled() => return,
+            }
+        }
     }
 
     pub fn report_progress(&self, transferred: u64, total: Option<u64>) {
@@ -374,6 +438,22 @@ impl TransferScheduler {
         F: Fn(TransferJob, JobControl) -> Fut,
         Fut: Future<Output = Result<(), JobFailure>>,
     {
+        self.run_with_pause(job, cancel, PauseToken::new(), store, execute)
+            .await
+    }
+
+    pub async fn run_with_pause<F, Fut>(
+        &self,
+        job: TransferJob,
+        cancel: CancelToken,
+        paused: PauseToken,
+        store: Arc<dyn TransferJobStore>,
+        execute: F,
+    ) -> Result<TransferJob, SchedulerError>
+    where
+        F: Fn(TransferJob, JobControl) -> Fut,
+        Fut: Future<Output = Result<(), JobFailure>>,
+    {
         let shared = Arc::new(Mutex::new(job));
         let pending_retry = {
             let current = lock_job(&shared);
@@ -416,6 +496,7 @@ impl TransferScheduler {
         }
 
         loop {
+            wait_while_paused(&paused, &cancel).await;
             if cancel.is_cancelled() {
                 return self.finish_cancelled(&shared, &store).await;
             }
@@ -450,6 +531,7 @@ impl TransferScheduler {
             self.save(&store, &snapshot)?;
             let control = JobControl {
                 cancel: cancel.clone(),
+                paused: paused.clone(),
                 job: Arc::clone(&shared),
                 store: Arc::clone(&store),
                 observer: self.observer.clone(),
@@ -600,14 +682,14 @@ fn provider_key(job: &TransferJob) -> &str {
 #[cfg(test)]
 mod tests {
     use super::{
-        CancelToken, ConcurrencyLimits, FixedJitter, JobFailure, RetryPolicy, SchedulerError,
-        TransferJobStore, TransferScheduler,
+        CancelToken, ConcurrencyLimits, FixedJitter, JobFailure, PauseToken, RetryPolicy,
+        SchedulerError, TransferJobStore, TransferScheduler,
     };
     use crate::transfer::{TransferJob, TransferLocation, TransferOperation, TransferStatus};
     use dockdrive_providers::RemotePath;
     use std::{
         sync::{
-            atomic::{AtomicUsize, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
             Arc, Mutex,
         },
         time::Duration,
@@ -952,6 +1034,44 @@ mod tests {
             .unwrap()
             .iter()
             .any(|saved| saved.transferred == 10 && saved.total == Some(10)));
+    }
+
+    #[tokio::test]
+    async fn paused_job_waits_until_resumed() {
+        let store = MemoryStore::new();
+        let paused = PauseToken::new();
+        paused.pause();
+        let started = Arc::new(AtomicBool::new(false));
+        let execute_started = Arc::clone(&started);
+        let paused_run = paused.clone();
+        let handle = tokio::spawn(async move {
+            scheduler(2, 1, 1)
+                .run_with_pause(
+                    job("paused", "local"),
+                    CancelToken::new(),
+                    paused_run,
+                    store,
+                    move |_job, control| {
+                        let started = Arc::clone(&execute_started);
+                        async move {
+                            control.wait_if_paused().await;
+                            started.store(true, Ordering::SeqCst);
+                            Ok(())
+                        }
+                    },
+                )
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!started.load(Ordering::SeqCst));
+        paused.resume();
+        let result = tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("paused job should finish after resume")
+            .unwrap();
+        assert_eq!(result.status, TransferStatus::Completed);
+        assert!(started.load(Ordering::SeqCst));
     }
 
     #[tokio::test]

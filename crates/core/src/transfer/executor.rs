@@ -98,6 +98,7 @@ async fn execute_upload(
         let mut transferred = resume_from;
         let mut buffer = vec![0_u8; 64 * 1024];
         loop {
+            control.wait_if_paused().await;
             if control.is_cancelled() {
                 let _ = staged.sync_all().await;
                 return Err(JobFailure::Cancelled);
@@ -264,6 +265,7 @@ async fn execute_download(
         control.report_progress(transferred, total);
         let mut buffer = vec![0_u8; 64 * 1024];
         loop {
+            control.wait_if_paused().await;
             if control.is_cancelled() {
                 let _ = output.sync_all().await;
                 return Err(JobFailure::Cancelled);
@@ -414,6 +416,7 @@ async fn execute_copy(
         let mut transferred = resume_from;
         let mut buffer = vec![0_u8; 64 * 1024];
         loop {
+            control.wait_if_paused().await;
             if control.is_cancelled() {
                 let _ = staged.sync_all().await;
                 return Err(JobFailure::Cancelled);

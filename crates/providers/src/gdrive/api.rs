@@ -437,6 +437,37 @@ impl GoogleDriveClient {
         Ok(file.into_drive_file())
     }
 
+    pub fn copy_file(
+        &self,
+        file_id: &str,
+        parent_id: Option<&str>,
+        name: &str,
+    ) -> Result<DriveFile, GoogleDriveError> {
+        let file_id = validate_drive_id(file_id)?;
+        let parent_id = validate_drive_id(parent_id.unwrap_or("root"))?;
+        let name = validate_name(name)?;
+        let mut url = Url::parse(FILES_URL).expect("Google Drive files URL is valid");
+        url.path_segments_mut()
+            .map_err(|_| GoogleDriveError::InvalidId)?
+            .push(file_id)
+            .push("copy");
+        url.query_pairs_mut()
+            .append_pair("fields", "id,name,mimeType,size,modifiedTime,md5Checksum");
+        let response = reqwest::blocking::Client::new()
+            .post(url)
+            .bearer_auth(self.refresh_access_token()?)
+            .json(&serde_json::json!({ "name": name, "parents": [parent_id] }))
+            .send()
+            .map_err(|_| GoogleDriveError::Request)?;
+        if !response.status().is_success() {
+            return Err(GoogleDriveError::Request);
+        }
+        response
+            .json::<FileResponse>()
+            .map_err(|_| GoogleDriveError::Request)
+            .map(FileResponse::into_drive_file)
+    }
+
     pub fn rename_file(&self, file_id: &str, name: &str) -> Result<DriveFile, GoogleDriveError> {
         let file_id = validate_drive_id(file_id)?;
         let name = validate_name(name)?;
@@ -840,6 +871,19 @@ mod tests {
         assert!(matches!(
             client.download_file_range("../bad", &mut Vec::new(), 2, Some(4), |_, _| {}, || Ok(())),
             Err(GoogleDriveError::InvalidId)
+        ));
+    }
+
+    #[test]
+    fn copy_validates_inputs_before_network_access() {
+        let client = GoogleDriveClient::new("client".to_owned(), None, "refresh".to_owned());
+        assert!(matches!(
+            client.copy_file("../secret", None, "copy.txt"),
+            Err(GoogleDriveError::InvalidId)
+        ));
+        assert!(matches!(
+            client.copy_file("file-id", None, "bad/name"),
+            Err(GoogleDriveError::InvalidName)
         ));
     }
 
