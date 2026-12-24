@@ -168,6 +168,7 @@ pub struct TransferJob {
     pub error: Option<String>,
     pub checkpoint: TransferCheckpoint,
     pub checksum: Option<Checksum>,
+    pub next_attempt_at: Option<i64>,
 }
 
 impl TransferJob {
@@ -220,6 +221,7 @@ impl TransferJob {
             error: None,
             checkpoint: TransferCheckpoint::default(),
             checksum: None,
+            next_attempt_at: None,
         })
     }
 

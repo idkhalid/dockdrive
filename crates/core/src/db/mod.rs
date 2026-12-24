@@ -44,9 +44,13 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "009_transfer_artifacts.sql",
         include_str!("migrations/009_transfer_artifacts.sql"),
     ),
+    (
+        "010_transfer_next_attempt.sql",
+        include_str!("migrations/010_transfer_next_attempt.sql"),
+    ),
 ];
 
-const TRANSFER_JOB_COLUMNS: &str = "id, name, operation, status, transferred, total, attempts, error, source_json, destination_json, checkpoint_partial_path, checkpoint_session_key, checksum_algorithm, checksum_value";
+const TRANSFER_JOB_COLUMNS: &str = "id, name, operation, status, transferred, total, attempts, error, source_json, destination_json, checkpoint_partial_path, checkpoint_session_key, checksum_algorithm, checksum_value, next_attempt_at";
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -195,6 +199,7 @@ fn transfer_job_from_row(row: &rusqlite::Row<'_>) -> Result<TransferJob, rusqlit
     let session_key: Option<String> = row.get(11)?;
     let checksum_algorithm: Option<String> = row.get(12)?;
     let checksum_value: Option<String> = row.get(13)?;
+    let next_attempt_at: Option<i64> = row.get(14)?;
     let checksum = match (checksum_algorithm, checksum_value) {
         (Some(algorithm), Some(value))
             if !algorithm.trim().is_empty() && !value.trim().is_empty() =>
@@ -232,6 +237,7 @@ fn transfer_job_from_row(row: &rusqlite::Row<'_>) -> Result<TransferJob, rusqlit
             session_key,
         },
         checksum,
+        next_attempt_at,
     })
 }
 
@@ -511,8 +517,8 @@ impl Database {
             .as_ref()
             .map(|checksum| checksum.value.as_str());
         self.connection.execute(
-            "INSERT INTO transfers (id, account_id, parent_id, direction, provider, name, status, transferred, total, speed_bps, error, file_id, local_path, operation, source_json, destination_json, checkpoint_partial_path, checkpoint_session_key, attempts, checksum_algorithm, checksum_value)
-             VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, NULL, NULL, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+            "INSERT INTO transfers (id, account_id, parent_id, direction, provider, name, status, transferred, total, speed_bps, error, file_id, local_path, operation, source_json, destination_json, checkpoint_partial_path, checkpoint_session_key, attempts, checksum_algorithm, checksum_value, next_attempt_at)
+             VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, NULL, NULL, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
              ON CONFLICT(id) DO UPDATE SET
                account_id = excluded.account_id,
                direction = excluded.direction,
@@ -531,6 +537,7 @@ impl Database {
                attempts = excluded.attempts,
                checksum_algorithm = excluded.checksum_algorithm,
                checksum_value = excluded.checksum_value,
+               next_attempt_at = excluded.next_attempt_at,
                updated_at = CURRENT_TIMESTAMP",
             rusqlite::params![
                 &job.id,
@@ -550,6 +557,7 @@ impl Database {
                 attempts,
                 checksum_algorithm,
                 checksum_value,
+                job.next_attempt_at,
             ],
         )?;
         Ok(())

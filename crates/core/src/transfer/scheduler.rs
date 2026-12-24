@@ -7,7 +7,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
@@ -375,8 +375,8 @@ impl TransferScheduler {
         Fut: Future<Output = Result<(), JobFailure>>,
     {
         let shared = Arc::new(Mutex::new(job));
-        {
-            let mut current = lock_job(&shared);
+        let pending_retry = {
+            let current = lock_job(&shared);
             if current.status == TransferStatus::Completed {
                 return Ok(current.clone());
             }
@@ -386,9 +386,30 @@ impl TransferScheduler {
             ) {
                 return Err(SchedulerError::AlreadyActive);
             }
+            if current.status == TransferStatus::Failed {
+                current.next_attempt_at
+            } else {
+                None
+            }
+        };
+        if let Some(retry_at) = pending_retry {
+            let now = now_millis();
+            if retry_at > now {
+                let wait = Duration::from_millis((retry_at - now) as u64);
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    _ = cancel.cancelled() => {
+                        return self.finish_cancelled(&shared, &store).await;
+                    }
+                }
+            }
+        }
+        {
+            let mut current = lock_job(&shared);
             if current.status != TransferStatus::Queued {
                 current.retry_ready()?;
             }
+            current.next_attempt_at = None;
             let snapshot = current.clone();
             drop(current);
             self.save(&store, &snapshot)?;
@@ -423,6 +444,7 @@ impl TransferScheduler {
                 current.attempts = current.attempts.saturating_add(1);
                 current.status = current.status.transition(TransferStatus::Running)?;
                 current.error = None;
+                current.next_attempt_at = None;
                 current.clone()
             };
             self.save(&store, &snapshot)?;
@@ -446,6 +468,7 @@ impl TransferScheduler {
                         let mut current = lock_job(&shared);
                         current.status = current.status.transition(TransferStatus::Completed)?;
                         current.error = None;
+                        current.next_attempt_at = None;
                         if let Some(total) = current.total {
                             current.transferred = total;
                         }
@@ -461,23 +484,34 @@ impl TransferScheduler {
                     return self.finish_failed(&shared, &store, message).await;
                 }
                 Err(JobFailure::Retryable(message)) => {
-                    let failed = {
-                        let mut current = lock_job(&shared);
-                        current.status = current.status.transition(TransferStatus::Failed)?;
-                        current.error = Some(message.clone());
-                        current.clone()
+                    let attempts = {
+                        let current = lock_job(&shared);
+                        current.attempts
                     };
-                    self.save(&store, &failed)?;
-                    if failed.attempts >= self.policy.max_attempts {
-                        return Ok(failed);
-                    }
-                    let delay = {
+                    let retryable = attempts < self.policy.max_attempts;
+                    let delay = if retryable {
                         let mut jitter = self
                             .jitter
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        self.policy.delay(failed.attempts, jitter.as_mut())
+                        self.policy.delay(attempts, jitter.as_mut())
+                    } else {
+                        Duration::ZERO
                     };
+                    let failed = {
+                        let mut current = lock_job(&shared);
+                        current.status = current.status.transition(TransferStatus::Failed)?;
+                        current.error = Some(message.clone());
+                        current.next_attempt_at = retryable.then(|| {
+                            now_millis()
+                                .saturating_add(delay.as_millis().min(i64::MAX as u128) as i64)
+                        });
+                        current.clone()
+                    };
+                    self.save(&store, &failed)?;
+                    if !retryable {
+                        return Ok(failed);
+                    }
                     tokio::select! {
                         _ = tokio::time::sleep(delay) => {}
                         _ = cancel.cancelled() => {
@@ -488,6 +522,7 @@ impl TransferScheduler {
                         let mut current = lock_job(&shared);
                         current.status = current.status.transition(TransferStatus::Queued)?;
                         current.error = None;
+                        current.next_attempt_at = None;
                         current.clone()
                     };
                     self.save(&store, &queued)?;
@@ -509,6 +544,7 @@ impl TransferScheduler {
                 return Ok(current.clone());
             }
             current.error = Some("Transfer cancelled".to_owned());
+            current.next_attempt_at = None;
             current.clone()
         };
         self.save(store, &cancelled)?;
@@ -530,11 +566,19 @@ impl TransferScheduler {
                 current.status = current.status.transition(TransferStatus::Failed)?;
             }
             current.error = Some(message);
+            current.next_attempt_at = None;
             current.clone()
         };
         self.save(store, &failed)?;
         Ok(failed)
     }
+}
+
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
 }
 
 fn lock_job(shared: &Arc<Mutex<TransferJob>>) -> std::sync::MutexGuard<'_, TransferJob> {
@@ -681,6 +725,47 @@ mod tests {
             .unwrap()
             .iter()
             .any(|job| job.status == TransferStatus::Failed));
+    }
+
+    #[tokio::test]
+    async fn persisted_next_attempt_is_respected_after_restart() {
+        let store = MemoryStore::new();
+        let mut job = job("persisted-backoff", "local");
+        job.transition(TransferStatus::Running).unwrap();
+        job.transition(TransferStatus::Failed).unwrap();
+        job.error = Some("transient".to_owned());
+        let retry_at = super::now_millis() + 30;
+        job.next_attempt_at = Some(retry_at);
+        store.save(&job).unwrap();
+        let started = Arc::new(Mutex::new(None::<i64>));
+        let execute_started = Arc::clone(&started);
+        let result = scheduler(3, 1, 1)
+            .run(
+                job,
+                CancelToken::new(),
+                store.clone(),
+                move |_job, _control| {
+                    let started = Arc::clone(&execute_started);
+                    async move {
+                        *started.lock().unwrap() = Some(super::now_millis());
+                        Ok(())
+                    }
+                },
+            )
+            .await
+            .unwrap();
+        assert!(started.lock().unwrap().unwrap_or(0) >= retry_at);
+        assert_eq!(result.status, TransferStatus::Completed);
+        assert!(result.next_attempt_at.is_none());
+        assert!(
+            store
+                .saved
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|saved| saved.status == TransferStatus::Failed
+                    && saved.next_attempt_at.is_some())
+        );
     }
 
     #[tokio::test]

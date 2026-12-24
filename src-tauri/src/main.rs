@@ -42,6 +42,7 @@ const LOCAL_ROOT_CREDENTIAL_REFERENCE: &str = "local";
 const SETTING_LOCAL_ROOT: &str = "local.root_path";
 const SETTING_WEBDAV_PORT: &str = "webdav.port";
 const DEFAULT_WEBDAV_PORT: u16 = 4918;
+const TRANSFER_MAX_ATTEMPTS: u32 = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GateState {
@@ -2232,10 +2233,13 @@ fn main() {
                 .transfer_jobs()?
                 .into_iter()
                 .filter(|job| {
-                    matches!(
+                    (matches!(
                         job.status,
                         TransferStatus::Queued | TransferStatus::Interrupted
-                    ) && is_local_job(job)
+                    ) || (job.status == TransferStatus::Failed
+                        && job.next_attempt_at.is_some()
+                        && job.attempts < TRANSFER_MAX_ATTEMPTS))
+                        && is_local_job(job)
                 })
                 .collect::<Vec<_>>();
             let initial_transfers = database
@@ -2259,7 +2263,7 @@ fn main() {
             let scheduler = Arc::new(
                 TransferScheduler::new(
                     RetryPolicy {
-                        max_attempts: 3,
+                        max_attempts: TRANSFER_MAX_ATTEMPTS,
                         base_delay: Duration::from_secs(1),
                         max_delay: Duration::from_secs(30),
                     },

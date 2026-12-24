@@ -256,3 +256,26 @@
 - Cleanup runs only at startup and is best-effort; vault sessions created before artifact tracking rely on legacy cleanup.
 - Live Google Drive checksum behavior depends on Drive returning `md5Checksum`; no live integration test was run.
 - Backoff next-attempt time is not persisted; crash during backoff leaves a retryable Failed job.
+
+## Step 1.1 (1): Persisted Retry Schedule
+
+### Changes
+
+- Added migration `010_transfer_next_attempt.sql` (`transfers.next_attempt_at` epoch milliseconds).
+- Added `TransferJob.next_attempt_at`; DB job save/load round-trips the retry timestamp.
+- Scheduler computes retry delay before persisting Failed state, stores `next_attempt_at`, and clears it on Queued/Running/Completed/Failed-terminal/Cancelled transitions.
+- Scheduler startup waits until persisted `next_attempt_at` before retrying (cancellable), so exponential backoff survives restart.
+- Tauri startup auto-resume now includes local Failed jobs that still have attempts remaining and a persisted retry timestamp.
+- Tests: persisted retry timestamp is respected after restart; existing retry/backoff/cancellation tests updated.
+
+### Verification
+
+- `cargo fmt --all -- --check`: passed
+- `cargo check --workspace --all-targets`: passed
+- `cargo test --workspace`: 78 passed (5 app + 40 core unit + 3 core integration + 29 providers unit + 1 provider integration), 0 failed
+- `cargo clippy --workspace --all-targets -- -D warnings`: passed
+
+### Known Limitations
+
+- Retry timestamp is stored as wall-clock milliseconds; clock changes can affect wait duration.
+- Only local jobs are auto-resumed at startup until Google Drive jobs are migrated to the generic engine.
