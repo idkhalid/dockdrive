@@ -6,10 +6,12 @@ use std::{
 };
 use tokio::io::AsyncRead;
 
+pub mod checksum;
 pub mod executor;
 pub mod job;
 pub mod scheduler;
 
+pub use checksum::{ChecksumError, ContentChecksums, ContentHasher};
 pub use executor::execute_job;
 pub use job::{
     TransferCheckpoint, TransferJob, TransferJobError, TransferLocation, TransferOperation,

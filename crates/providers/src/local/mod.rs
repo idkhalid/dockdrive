@@ -1,8 +1,9 @@
 use crate::{
-    ByteRange, Entry, ProviderCapabilities, ProviderError, ReadStream, RemotePath, StorageProvider,
-    WriteStream,
+    ByteRange, Checksum, Entry, ProviderCapabilities, ProviderError, ReadStream, RemotePath,
+    StorageProvider, WriteStream,
 };
 use async_trait::async_trait;
+use sha2::{Digest, Sha256};
 use std::{
     io::{ErrorKind, SeekFrom},
     path::{Path, PathBuf},
@@ -126,7 +127,7 @@ impl StorageProvider for LocalProvider {
             range_reads: true,
             atomic_rename: true,
             server_side_copy: false,
-            checksums: false,
+            checksums: true,
         }
     }
 
@@ -266,6 +267,30 @@ impl StorageProvider for LocalProvider {
             .await
             .map_err(map_io)
     }
+
+    async fn checksum(&self, path: &RemotePath) -> Result<Option<Checksum>, ProviderError> {
+        let resolved = self.resolve_existing(path)?;
+        let metadata = tokio::fs::metadata(&resolved).await.map_err(map_io)?;
+        if metadata.is_dir() {
+            return Err(ProviderError::OperationFailed);
+        }
+        let mut file = tokio::fs::File::open(&resolved).await.map_err(map_io)?;
+        let mut hasher = Sha256::new();
+        let mut buffer = [0_u8; 64 * 1024];
+        loop {
+            let read = file.read(&mut buffer).await.map_err(map_io)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+        let digest = hasher.finalize();
+        let value = digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        Ok(Some(Checksum::new("sha256", value)))
+    }
 }
 
 #[cfg(test)]
@@ -321,6 +346,14 @@ mod tests {
             .unwrap();
         assert_eq!(written.size, Some(11));
         assert_eq!(written.remote_id, "docs/hello.txt");
+
+        let checksum = provider.checksum(&file_path).await.unwrap().unwrap();
+        assert_eq!(checksum.algorithm, "sha256");
+        assert_eq!(
+            checksum.value,
+            "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
+        );
+        assert!(provider.capabilities().checksums);
 
         let listed = provider
             .list(&RemotePath::parse("docs").unwrap())

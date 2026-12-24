@@ -1,7 +1,7 @@
 use super::api::{DriveFile, GoogleDriveClient, GoogleDriveError, FOLDER_MIME};
 use crate::{
-    ByteRange, Entry, ProviderCapabilities, ProviderError, ReadStream, RemotePath, StorageProvider,
-    WriteStream,
+    ByteRange, Checksum, Entry, ProviderCapabilities, ProviderError, ReadStream, RemotePath,
+    StorageProvider, WriteStream,
 };
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -99,6 +99,7 @@ struct FoundFile {
     mime_type: String,
     size: Option<String>,
     modified_time: Option<String>,
+    md5_checksum: Option<String>,
 }
 
 impl FoundFile {
@@ -109,6 +110,7 @@ impl FoundFile {
             mime_type: self.mime_type,
             size: self.size.and_then(|value| value.parse().ok()),
             modified_time: self.modified_time,
+            md5_checksum: self.md5_checksum,
         }
     }
 }
@@ -130,7 +132,10 @@ fn find_child(
             ),
         );
         query.append_pair("pageSize", "1");
-        query.append_pair("fields", "files(id,name,mimeType,size,modifiedTime)");
+        query.append_pair(
+            "fields",
+            "files(id,name,mimeType,size,modifiedTime,md5Checksum)",
+        );
     }
     let response = reqwest::blocking::Client::new()
         .get(url)
@@ -315,7 +320,7 @@ impl StorageProvider for GoogleDriveClient {
             range_reads: true,
             atomic_rename: false,
             server_side_copy: false,
-            checksums: false,
+            checksums: true,
         }
     }
 
@@ -492,6 +497,22 @@ impl StorageProvider for GoogleDriveClient {
         })
         .await
     }
+
+    async fn checksum(&self, path: &RemotePath) -> Result<Option<Checksum>, ProviderError> {
+        if path.is_root() {
+            return Ok(None);
+        }
+        let client = self.clone();
+        let path = path.clone();
+        blocking(client, move |client| {
+            let file = resolve_path(&client, &path)?.ok_or(ProviderError::NotFound)?;
+            if file.mime_type == FOLDER_MIME {
+                return Ok(None);
+            }
+            Ok(file.md5_checksum.map(|value| Checksum::new("md5", value)))
+        })
+        .await
+    }
 }
 
 #[cfg(test)]
@@ -509,7 +530,7 @@ mod tests {
         assert!(capabilities.range_reads);
         assert!(!capabilities.atomic_rename);
         assert!(!capabilities.server_side_copy);
-        assert!(!capabilities.checksums);
+        assert!(capabilities.checksums);
     }
 
     #[test]

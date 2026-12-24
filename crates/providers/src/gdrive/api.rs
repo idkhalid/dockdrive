@@ -240,7 +240,7 @@ impl GoogleDriveClient {
         let name = validate_name(name)?;
         let mut url = Url::parse(FILES_URL).expect("Google Drive files URL is valid");
         url.query_pairs_mut()
-            .append_pair("fields", "id,name,mimeType,size,modifiedTime");
+            .append_pair("fields", "id,name,mimeType,size,modifiedTime,md5Checksum");
         let metadata = FileMetadata {
             name: &name,
             mime_type: FOLDER_MIME,
@@ -294,7 +294,7 @@ impl GoogleDriveClient {
         {
             let mut query = url.query_pairs_mut();
             query.append_pair("uploadType", "resumable");
-            query.append_pair("fields", "id,name,mimeType,size,modifiedTime");
+            query.append_pair("fields", "id,name,mimeType,size,modifiedTime,md5Checksum");
         }
         let metadata = FileMetadata {
             name: &name,
@@ -445,7 +445,7 @@ impl GoogleDriveClient {
             .map_err(|_| GoogleDriveError::InvalidId)?
             .push(file_id);
         url.query_pairs_mut()
-            .append_pair("fields", "id,name,mimeType,size,modifiedTime");
+            .append_pair("fields", "id,name,mimeType,size,modifiedTime,md5Checksum");
         let response = reqwest::blocking::Client::new()
             .patch(url)
             .bearer_auth(self.refresh_access_token()?)
@@ -617,7 +617,7 @@ fn list_files(
         query.append_pair("pageSize", &page_size.to_string());
         query.append_pair(
             "fields",
-            "nextPageToken,files(id,name,mimeType,size,modifiedTime)",
+            "nextPageToken,files(id,name,mimeType,size,modifiedTime,md5Checksum)",
         );
         if let Some(page_token) = page_token {
             query.append_pair("pageToken", page_token);
@@ -651,6 +651,7 @@ pub struct DriveFile {
     pub mime_type: String,
     pub size: Option<u64>,
     pub modified_time: Option<String>,
+    pub md5_checksum: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilePage {
@@ -693,6 +694,7 @@ struct FileResponse {
     mime_type: String,
     size: Option<String>,
     modified_time: Option<String>,
+    md5_checksum: Option<String>,
 }
 
 impl FileResponse {
@@ -703,6 +705,7 @@ impl FileResponse {
             mime_type: self.mime_type,
             size: self.size.and_then(|size| size.parse().ok()),
             modified_time: self.modified_time,
+            md5_checksum: self.md5_checksum,
         }
     }
 }

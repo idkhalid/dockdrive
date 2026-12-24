@@ -1,4 +1,4 @@
-use dockdrive_providers::RemotePath;
+use dockdrive_providers::{Checksum, RemotePath};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -167,6 +167,7 @@ pub struct TransferJob {
     pub attempts: u32,
     pub error: Option<String>,
     pub checkpoint: TransferCheckpoint,
+    pub checksum: Option<Checksum>,
 }
 
 impl TransferJob {
@@ -218,6 +219,7 @@ impl TransferJob {
             attempts: 0,
             error: None,
             checkpoint: TransferCheckpoint::default(),
+            checksum: None,
         })
     }
 

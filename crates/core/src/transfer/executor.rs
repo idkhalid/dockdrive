@@ -1,14 +1,15 @@
 use super::{
+    checksum::{ContentChecksums, ContentHasher},
     finalize_partial_download, partial_path, resume_offset,
     scheduler::{JobControl, JobFailure},
     TransferError, TransferJob, TransferLocation, TransferOperation,
 };
-use dockdrive_providers::{ByteRange, ProviderError, StorageProvider};
+use dockdrive_providers::{ByteRange, ProviderError, RemotePath, StorageProvider};
 use std::{
     io,
     path::Path,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex},
     task::{Context, Poll},
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
@@ -53,11 +54,21 @@ async fn execute_upload(
         .await
         .map_err(|_| JobFailure::Permanent("Upload source file could not be opened".to_owned()))?;
     control.report_progress(0, Some(total));
-    let reader = ProgressReader::new(file, 0, Some(total), control.clone());
+    let hasher = Arc::new(Mutex::new(ContentHasher::new()));
+    let reader = ProgressReader::new(
+        file,
+        0,
+        Some(total),
+        control.clone(),
+        Some(Arc::clone(&hasher)),
+    );
     let entry = provider
         .write(path, Box::pin(reader))
         .await
         .map_err(|error| map_provider_error(error, control))?;
+    let hashes = finish_hasher(&hasher);
+    verify_provider_checksum(&provider, path, &hashes, control).await?;
+    control.set_checksum(Some(hashes.sha256_checksum()));
     let completed = entry.size.unwrap_or(total);
     control.report_progress(completed, Some(completed));
     Ok(())
@@ -102,6 +113,27 @@ async fn execute_download(
         resume_from = 0;
     }
     let skip_download = resume_from > 0 && total.is_some_and(|total| resume_from == total);
+    let mut hasher = ContentHasher::new();
+    if resume_from > 0 {
+        let mut existing = tokio::fs::File::open(&partial).await.map_err(|_| {
+            JobFailure::Retryable("Download checkpoint could not be read".to_owned())
+        })?;
+        let mut remaining = resume_from;
+        let mut buffer = [0_u8; 64 * 1024];
+        while remaining > 0 {
+            let want = remaining.min(buffer.len() as u64) as usize;
+            let read = existing.read(&mut buffer[..want]).await.map_err(|_| {
+                JobFailure::Retryable("Download checkpoint could not be read".to_owned())
+            })?;
+            if read == 0 {
+                return Err(JobFailure::Retryable(
+                    "Download checkpoint is incomplete".to_owned(),
+                ));
+            }
+            hasher.update(&buffer[..read]);
+            remaining -= read as u64;
+        }
+    }
     if !skip_download {
         let mut output = if resume_from > 0 {
             tokio::fs::OpenOptions::new()
@@ -148,6 +180,7 @@ async fn execute_download(
             output.write_all(&buffer[..read]).await.map_err(|_| {
                 JobFailure::Retryable("Download checkpoint could not be written".to_owned())
             })?;
+            hasher.update(&buffer[..read]);
             transferred += read as u64;
             control.report_progress(transferred, total);
         }
@@ -163,6 +196,15 @@ async fn execute_download(
             }
         }
     }
+
+    let hashes = hasher.finish();
+    if let Err(error) = verify_provider_checksum(&provider, source, &hashes, control).await {
+        if matches!(error, JobFailure::Permanent(_)) {
+            let _ = tokio::fs::remove_file(&partial).await;
+        }
+        return Err(error);
+    }
+    control.set_checksum(Some(hashes.sha256_checksum()));
 
     let finalize_directory = directory.clone();
     let finalize_name = file_name.clone();
@@ -218,14 +260,43 @@ async fn execute_copy(
         .read(source)
         .await
         .map_err(|error| map_provider_error(error, control))?;
-    let reader = ProgressReader::new(reader, 0, total, control.clone());
+    let hasher = Arc::new(Mutex::new(ContentHasher::new()));
+    let reader = ProgressReader::new(reader, 0, total, control.clone(), Some(Arc::clone(&hasher)));
     let entry = provider
         .write(destination, Box::pin(reader))
         .await
         .map_err(|error| map_provider_error(error, control))?;
+    let hashes = finish_hasher(&hasher);
+    verify_provider_checksum(&provider, destination, &hashes, control).await?;
+    control.set_checksum(Some(hashes.sha256_checksum()));
     let completed = entry.size.or(total).unwrap_or(0);
     control.report_progress(completed, Some(completed));
     Ok(())
+}
+
+fn finish_hasher(hasher: &Arc<Mutex<ContentHasher>>) -> ContentChecksums {
+    let mut guard = hasher
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    std::mem::take(&mut *guard).finish()
+}
+
+async fn verify_provider_checksum(
+    provider: &Arc<dyn StorageProvider>,
+    path: &RemotePath,
+    hashes: &ContentChecksums,
+    control: &JobControl,
+) -> Result<(), JobFailure> {
+    if !provider.capabilities().checksums {
+        return Ok(());
+    }
+    match provider.checksum(path).await {
+        Ok(Some(expected)) => hashes.verify(&expected).map_err(|error| {
+            JobFailure::Permanent(format!("Checksum verification failed: {error}"))
+        }),
+        Ok(None) => Ok(()),
+        Err(error) => Err(map_provider_error(error, control)),
+    }
 }
 
 fn map_provider_error(error: ProviderError, control: &JobControl) -> JobFailure {
@@ -249,15 +320,23 @@ struct ProgressReader<R> {
     transferred: u64,
     total: Option<u64>,
     control: JobControl,
+    hasher: Option<Arc<Mutex<ContentHasher>>>,
 }
 
 impl<R> ProgressReader<R> {
-    fn new(inner: R, transferred: u64, total: Option<u64>, control: JobControl) -> Self {
+    fn new(
+        inner: R,
+        transferred: u64,
+        total: Option<u64>,
+        control: JobControl,
+        hasher: Option<Arc<Mutex<ContentHasher>>>,
+    ) -> Self {
         Self {
             inner,
             transferred,
             total,
             control,
+            hasher,
         }
     }
 }
@@ -280,6 +359,12 @@ impl<R: AsyncRead + Unpin> AsyncRead for ProgressReader<R> {
             Poll::Ready(Ok(())) => {
                 let read = buffer.filled().len().saturating_sub(before);
                 if read > 0 {
+                    if let Some(hasher) = &this.hasher {
+                        hasher
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .update(&buffer.filled()[before..]);
+                    }
                     this.transferred = this.transferred.saturating_add(read as u64);
                     this.control.report_progress(this.transferred, this.total);
                 }
@@ -386,7 +471,19 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(result.status, TransferStatus::Completed);
+        assert_eq!(
+            result.status,
+            TransferStatus::Completed,
+            "error: {:?}",
+            result.error
+        );
+        assert_eq!(
+            result.checksum,
+            Some(dockdrive_providers::Checksum::new(
+                "sha256",
+                "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
+            ))
+        );
         assert_eq!(read_all(&provider, "docs/hello.txt").await, b"hello world");
 
         let download = TransferJob::new(
@@ -411,7 +508,19 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(result.status, TransferStatus::Completed);
+        assert_eq!(
+            result.status,
+            TransferStatus::Completed,
+            "error: {:?}",
+            result.error
+        );
+        assert_eq!(
+            result.checksum,
+            Some(dockdrive_providers::Checksum::new(
+                "sha256",
+                "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
+            ))
+        );
         assert_eq!(
             std::fs::read(downloads.join("hello.txt")).unwrap(),
             b"hello world"
@@ -440,7 +549,19 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(result.status, TransferStatus::Completed);
+        assert_eq!(
+            result.status,
+            TransferStatus::Completed,
+            "error: {:?}",
+            result.error
+        );
+        assert_eq!(
+            result.checksum,
+            Some(dockdrive_providers::Checksum::new(
+                "sha256",
+                "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
+            ))
+        );
         assert_eq!(
             read_all(&provider, "docs/hello-copy.txt").await,
             b"hello world"
@@ -499,7 +620,19 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(result.status, TransferStatus::Completed);
+        assert_eq!(
+            result.status,
+            TransferStatus::Completed,
+            "error: {:?}",
+            result.error
+        );
+        assert_eq!(
+            result.checksum,
+            Some(dockdrive_providers::Checksum::new(
+                "sha256",
+                "72399361da6a7754fec986dca5b7cbaf1c810a28ded4abaf56b2106d06cb78b0"
+            ))
+        );
         assert_eq!(
             std::fs::read(downloads.join("data.bin")).unwrap(),
             b"abcdefghij"

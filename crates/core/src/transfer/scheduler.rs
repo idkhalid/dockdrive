@@ -1,4 +1,5 @@
 use super::{TransferJob, TransferLocation, TransferStatus};
+use dockdrive_providers::Checksum;
 use std::{
     collections::HashMap,
     future::Future,
@@ -261,6 +262,23 @@ impl JobControl {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             job.checkpoint.partial_path = partial_path;
             job.checkpoint.session_key = session_key;
+            job.clone()
+        };
+        if let Err(error) = self.store.save(&snapshot) {
+            self.record_persistence_error(error);
+        }
+        if let Some(observer) = &self.observer {
+            observer.on_job(&snapshot);
+        }
+    }
+
+    pub fn set_checksum(&self, checksum: Option<Checksum>) {
+        let snapshot = {
+            let mut job = self
+                .job
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            job.checksum = checksum;
             job.clone()
         };
         if let Err(error) = self.store.save(&snapshot) {

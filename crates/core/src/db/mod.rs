@@ -2,7 +2,7 @@ use crate::transfer::{
     TransferCheckpoint, TransferJob, TransferLocation, TransferOperation, TransferStatus,
 };
 use crate::vfs::StorageRoot;
-use dockdrive_providers::RemotePath;
+use dockdrive_providers::{Checksum, RemotePath};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -32,9 +32,13 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "006_transfer_jobs.sql",
         include_str!("migrations/006_transfer_jobs.sql"),
     ),
+    (
+        "007_transfer_checksums.sql",
+        include_str!("migrations/007_transfer_checksums.sql"),
+    ),
 ];
 
-const TRANSFER_JOB_COLUMNS: &str = "id, name, operation, status, transferred, total, attempts, error, source_json, destination_json, checkpoint_partial_path, checkpoint_session_key";
+const TRANSFER_JOB_COLUMNS: &str = "id, name, operation, status, transferred, total, attempts, error, source_json, destination_json, checkpoint_partial_path, checkpoint_session_key, checksum_algorithm, checksum_value";
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -181,6 +185,22 @@ fn transfer_job_from_row(row: &rusqlite::Row<'_>) -> Result<TransferJob, rusqlit
     let destination = decode_location(9, &row.get::<_, String>(9)?)?;
     let partial_path = row.get::<_, Option<String>>(10)?.map(PathBuf::from);
     let session_key: Option<String> = row.get(11)?;
+    let checksum_algorithm: Option<String> = row.get(12)?;
+    let checksum_value: Option<String> = row.get(13)?;
+    let checksum = match (checksum_algorithm, checksum_value) {
+        (Some(algorithm), Some(value))
+            if !algorithm.trim().is_empty() && !value.trim().is_empty() =>
+        {
+            Some(Checksum::new(algorithm, value))
+        }
+        (None, None) => None,
+        _ => {
+            return Err(text_conversion_error(
+                12,
+                "stored transfer checksum is invalid",
+            ))
+        }
+    };
     Ok(TransferJob {
         id,
         name,
@@ -203,6 +223,7 @@ fn transfer_job_from_row(row: &rusqlite::Row<'_>) -> Result<TransferJob, rusqlit
             partial_path,
             session_key,
         },
+        checksum,
     })
 }
 
@@ -473,9 +494,17 @@ impl Database {
         let progress = job.transferred.min(i64::MAX as u64) as i64;
         let total = job.total.map(|value| value.min(i64::MAX as u64) as i64);
         let attempts = i64::from(job.attempts);
+        let checksum_algorithm = job
+            .checksum
+            .as_ref()
+            .map(|checksum| checksum.algorithm.as_str());
+        let checksum_value = job
+            .checksum
+            .as_ref()
+            .map(|checksum| checksum.value.as_str());
         self.connection.execute(
-            "INSERT INTO transfers (id, account_id, parent_id, direction, provider, name, status, transferred, total, speed_bps, error, file_id, local_path, operation, source_json, destination_json, checkpoint_partial_path, checkpoint_session_key, attempts)
-             VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, NULL, NULL, ?10, ?11, ?12, ?13, ?14, ?15)
+            "INSERT INTO transfers (id, account_id, parent_id, direction, provider, name, status, transferred, total, speed_bps, error, file_id, local_path, operation, source_json, destination_json, checkpoint_partial_path, checkpoint_session_key, attempts, checksum_algorithm, checksum_value)
+             VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, NULL, NULL, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT(id) DO UPDATE SET
                account_id = excluded.account_id,
                direction = excluded.direction,
@@ -492,8 +521,10 @@ impl Database {
                checkpoint_partial_path = excluded.checkpoint_partial_path,
                checkpoint_session_key = excluded.checkpoint_session_key,
                attempts = excluded.attempts,
+               checksum_algorithm = excluded.checksum_algorithm,
+               checksum_value = excluded.checksum_value,
                updated_at = CURRENT_TIMESTAMP",
-            (
+            rusqlite::params![
                 &job.id,
                 &account_id,
                 job.operation.as_str(),
@@ -509,7 +540,9 @@ impl Database {
                 partial_path,
                 &job.checkpoint.session_key,
                 attempts,
-            ),
+                checksum_algorithm,
+                checksum_value,
+            ],
         )?;
         Ok(())
     }
@@ -765,6 +798,7 @@ mod tests {
         running.apply_progress(12, Some(42));
         running.checkpoint.session_key = Some("upload:running-1".to_owned());
         running.attempts = 2;
+        running.checksum = Some(dockdrive_providers::Checksum::new("sha256", "abc123"));
         database.save_transfer_job(&running).unwrap();
 
         let mut paused = TransferJob::new(
@@ -803,6 +837,10 @@ mod tests {
         assert_eq!(
             recovered.checkpoint.session_key.as_deref(),
             Some("upload:running-1")
+        );
+        assert_eq!(
+            recovered.checksum,
+            Some(dockdrive_providers::Checksum::new("sha256", "abc123"))
         );
         let recovered_paused = database.transfer_job("paused-1").unwrap().unwrap();
         assert_eq!(recovered_paused.status, TransferStatus::Interrupted);

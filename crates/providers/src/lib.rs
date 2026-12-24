@@ -82,6 +82,21 @@ pub struct ProviderCapabilities {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checksum {
+    pub algorithm: String,
+    pub value: String,
+}
+
+impl Checksum {
+    pub fn new(algorithm: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            algorithm: algorithm.into().trim().to_ascii_lowercase(),
+            value: value.into().trim().to_ascii_lowercase(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub remote_id: String,
     pub name: String,
@@ -121,11 +136,15 @@ pub trait StorageProvider: Send + Sync {
     async fn create_dir(&self, path: &RemotePath) -> Result<(), ProviderError>;
     async fn delete(&self, path: &RemotePath) -> Result<(), ProviderError>;
     async fn rename(&self, from: &RemotePath, to: &RemotePath) -> Result<(), ProviderError>;
+
+    async fn checksum(&self, _path: &RemotePath) -> Result<Option<Checksum>, ProviderError> {
+        Ok(None)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ByteRange, ProviderError, RemotePath};
+    use super::{ByteRange, Checksum, ProviderError, RemotePath};
 
     #[test]
     fn rejects_path_traversal_and_platform_separators() {
@@ -163,5 +182,12 @@ mod tests {
             Err(ProviderError::InvalidRange)
         );
         assert!(ByteRange::new(5, Some(10)).is_ok());
+    }
+
+    #[test]
+    fn checksums_normalize_algorithm_and_value() {
+        let checksum = Checksum::new(" SHA256 ", " ABCDEF ");
+        assert_eq!(checksum.algorithm, "sha256");
+        assert_eq!(checksum.value, "abcdef");
     }
 }

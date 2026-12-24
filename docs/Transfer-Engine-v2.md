@@ -134,3 +134,31 @@
 - Local downloads resume from validated partial checkpoints; local uploads/copies restart from zero on retry.
 - Local jobs support cancellation but not pause/resume yet.
 - Checksum validation (Commit 5), cache manager (Commit 6), TTL/orphan cleanup (Commit 7), and full integration/regression tests (Commit 8) remain.
+
+## Commit 5: Checksum Capability and Validation
+
+### Changes
+
+- Added `dockdrive_providers::Checksum` and default `StorageProvider::checksum` method (API-compatible; default returns `None`).
+- `LocalProvider`: `capabilities.checksums = true`; implements streaming SHA-256 checksums; test verifies known hash.
+- `GoogleDriveClient`: `md5Checksum` now requested in Drive fields and exposed through `checksum()` for binary files; capability flagged true; Google Docs/folders return `None`.
+- Added `core::transfer::checksum` with `ContentHasher` computing streaming SHA-256 + MD5, `ContentChecksums::verify`, and typed `ChecksumError`.
+- Extended `TransferJob` with `checksum: Option<Checksum>`; migration `007_transfer_checksums.sql` adds `checksum_algorithm`/`checksum_value`; DB round-trip persists checksum.
+- Scheduler `JobControl::set_checksum` persists and notifies observers.
+- Executor:
+  - Upload/copy hash streamed bytes via `ProgressReader`; download hashes chunks and re-hashes existing partial bytes on resume.
+  - Provider capability detection: when `capabilities.checksums` is true and `checksum()` returns a value, expected checksum is verified against streamed hashes (SHA-256 or MD5); unsupported algorithms/mismatches fail permanently; providers without checksum support fall back to computed streaming SHA-256 stored on the job.
+  - Download checksum mismatch removes stale partial before failing.
+- Tests cover checksum normalization, known SHA-256/MD5 vectors, mismatch/unsupported errors, DB checksum round-trip, executor checksum assertions including resumed download.
+
+### Verification
+
+- `cargo fmt --all -- --check`: passed
+- `cargo check --workspace --all-targets`: passed
+- `cargo test --workspace`: 67 passed (4 app + 34 core + 29 providers), 0 failed
+- `cargo clippy --workspace --all-targets -- -D warnings`: passed
+
+### Known Limitations After Commit 5
+
+- Google Drive checksum verification is validated only through unit/API shape tests here; live network behavior depends on Drive returning `md5Checksum` (Google Docs and some files have no checksum and fall back to streamed SHA-256).
+- Cache manager (Commit 6), TTL/orphan cleanup (Commit 7), and integration/regression tests (Commit 8) remain.
