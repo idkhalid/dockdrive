@@ -279,3 +279,25 @@
 
 - Retry timestamp is stored as wall-clock milliseconds; clock changes can affect wait duration.
 - Only local jobs are auto-resumed at startup until Google Drive jobs are migrated to the generic engine.
+
+## Step 1.1 (3): Resumable Local Upload and Copy
+
+### Changes
+
+- Upload and copy now stage bytes into a checkpoint partial file under the transfer checkpoint directory instead of streaming straight to the provider.
+- Existing partial checkpoints are validated against source size and range capability, hashed, and resumed by appending remaining bytes.
+- Completed staging is streamed to the provider, provider checksums are verified, and the partial is removed only after success.
+- Source changes during staging discard the checkpoint and return a retryable error; copy re-verifies the source checksum after staging.
+- Tests: local upload and copy resume from pre-populated staging checkpoints and clean up partials.
+
+### Verification
+
+- `cargo fmt --all -- --check`: passed
+- `cargo check --workspace --all-targets`: passed
+- `cargo test --workspace`: 79 passed (5 app + 41 core unit + 3 core integration + 29 providers unit + 1 provider integration), 0 failed
+- `cargo clippy --workspace --all-targets -- -D warnings`: passed
+
+### Known Limitations
+
+- Local upload/copy now performs an extra staging write and read; acceptable for resumability but slower for very large local copies.
+- Staging partials are still cleaned by the existing TTL cleanup when abandoned.

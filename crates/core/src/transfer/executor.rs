@@ -12,7 +12,7 @@ use std::{
     sync::{Arc, Mutex},
     task::{Context, Poll},
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, ReadBuf};
 
 pub async fn execute_job(
     job: &TransferJob,
@@ -21,11 +21,11 @@ pub async fn execute_job(
     checkpoint_dir: &Path,
 ) -> Result<(), JobFailure> {
     match job.operation {
-        TransferOperation::Upload => execute_upload(job, control, provider).await,
+        TransferOperation::Upload => execute_upload(job, control, provider, checkpoint_dir).await,
         TransferOperation::Download => {
             execute_download(job, control, provider, checkpoint_dir).await
         }
-        TransferOperation::Copy => execute_copy(job, control, provider).await,
+        TransferOperation::Copy => execute_copy(job, control, provider, checkpoint_dir).await,
     }
 }
 
@@ -33,6 +33,7 @@ async fn execute_upload(
     job: &TransferJob,
     control: &JobControl,
     provider: Arc<dyn StorageProvider>,
+    checkpoint_dir: &Path,
 ) -> Result<(), JobFailure> {
     let (TransferLocation::LocalFile(source), TransferLocation::Provider { path, .. }) =
         (&job.source, &job.destination)
@@ -50,27 +51,127 @@ async fn execute_upload(
         ));
     }
     let total = metadata.len();
-    let file = tokio::fs::File::open(source)
+    let partial = partial_path(checkpoint_dir, &job.id)
+        .map_err(|_| JobFailure::Permanent("Transfer identifier is invalid".to_owned()))?;
+    let source_changed = job.total.is_some_and(|known| known != total);
+    if source_changed {
+        let _ = tokio::fs::remove_file(&partial).await;
+    }
+    let resume_from = if source_changed {
+        0
+    } else {
+        resume_offset(&partial, Some(total), true)
+    };
+    control.report_progress(resume_from, Some(total));
+    if job.checkpoint.partial_path.as_deref() != Some(partial.as_path()) || source_changed {
+        control.set_checkpoint(Some(partial.clone()), None);
+    }
+
+    let mut hasher = ContentHasher::new();
+    let skip_stage = resume_from > 0 && resume_from == total;
+    if skip_stage {
+        hash_existing_partial(&partial, Some(total), &mut hasher).await?;
+    } else {
+        if resume_from > 0 {
+            hash_existing_partial(&partial, Some(resume_from), &mut hasher).await?;
+        }
+        let mut source_file = tokio::fs::File::open(source).await.map_err(|_| {
+            JobFailure::Permanent("Upload source file could not be opened".to_owned())
+        })?;
+        if resume_from > 0 {
+            source_file
+                .seek(std::io::SeekFrom::Start(resume_from))
+                .await
+                .map_err(|_| {
+                    JobFailure::Retryable("Upload source could not be seeked".to_owned())
+                })?;
+        }
+        let mut staged = if resume_from > 0 {
+            tokio::fs::OpenOptions::new()
+                .append(true)
+                .open(&partial)
+                .await
+        } else {
+            tokio::fs::File::create(&partial).await
+        }
+        .map_err(|_| JobFailure::Retryable("Upload checkpoint could not be written".to_owned()))?;
+        let mut transferred = resume_from;
+        let mut buffer = vec![0_u8; 64 * 1024];
+        loop {
+            if control.is_cancelled() {
+                let _ = staged.sync_all().await;
+                return Err(JobFailure::Cancelled);
+            }
+            let read = source_file.read(&mut buffer).await.map_err(|_| {
+                JobFailure::Permanent("Upload source file could not be read".to_owned())
+            })?;
+            if read == 0 {
+                break;
+            }
+            staged.write_all(&buffer[..read]).await.map_err(|_| {
+                JobFailure::Retryable("Upload checkpoint could not be written".to_owned())
+            })?;
+            hasher.update(&buffer[..read]);
+            transferred += read as u64;
+            control.report_progress(transferred, Some(total));
+        }
+        staged.sync_all().await.map_err(|_| {
+            JobFailure::Retryable("Upload checkpoint could not be written".to_owned())
+        })?;
+        drop(staged);
+        if transferred != total {
+            let _ = tokio::fs::remove_file(&partial).await;
+            control.set_checkpoint(None, None);
+            return Err(JobFailure::Retryable(
+                "Upload source changed during transfer".to_owned(),
+            ));
+        }
+    }
+
+    let hashes = hasher.finish();
+    let staged_file = tokio::fs::File::open(&partial)
         .await
-        .map_err(|_| JobFailure::Permanent("Upload source file could not be opened".to_owned()))?;
-    control.report_progress(0, Some(total));
-    let hasher = Arc::new(Mutex::new(ContentHasher::new()));
-    let reader = ProgressReader::new(
-        file,
-        0,
-        Some(total),
-        control.clone(),
-        Some(Arc::clone(&hasher)),
-    );
+        .map_err(|_| JobFailure::Retryable("Upload checkpoint could not be opened".to_owned()))?;
+    let reader = ProgressReader::new(staged_file, total, Some(total), control.clone(), None);
     let entry = provider
         .write(path, Box::pin(reader))
         .await
         .map_err(|error| map_provider_error(error, control))?;
-    let hashes = finish_hasher(&hasher);
     verify_provider_checksum(&provider, path, &hashes, control).await?;
     control.set_checksum(Some(hashes.sha256_checksum()));
+    control.set_checkpoint(None, None);
+    let _ = tokio::fs::remove_file(&partial).await;
     let completed = entry.size.unwrap_or(total);
     control.report_progress(completed, Some(completed));
+    Ok(())
+}
+
+async fn hash_existing_partial(
+    partial: &Path,
+    limit: Option<u64>,
+    hasher: &mut ContentHasher,
+) -> Result<(), JobFailure> {
+    let mut existing = tokio::fs::File::open(partial)
+        .await
+        .map_err(|_| JobFailure::Retryable("Transfer checkpoint could not be read".to_owned()))?;
+    let mut remaining = limit.unwrap_or(u64::MAX);
+    let mut buffer = vec![0_u8; 64 * 1024];
+    while remaining > 0 {
+        let want = remaining.min(buffer.len() as u64) as usize;
+        let read = existing.read(&mut buffer[..want]).await.map_err(|_| {
+            JobFailure::Retryable("Transfer checkpoint could not be read".to_owned())
+        })?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        remaining = remaining.saturating_sub(read as u64);
+    }
+    if limit.is_some() && remaining > 0 {
+        return Err(JobFailure::Retryable(
+            "Transfer checkpoint is incomplete".to_owned(),
+        ));
+    }
     Ok(())
 }
 
@@ -119,7 +220,7 @@ async fn execute_download(
             JobFailure::Retryable("Download checkpoint could not be read".to_owned())
         })?;
         let mut remaining = resume_from;
-        let mut buffer = [0_u8; 64 * 1024];
+        let mut buffer = vec![0_u8; 64 * 1024];
         while remaining > 0 {
             let want = remaining.min(buffer.len() as u64) as usize;
             let read = existing.read(&mut buffer[..want]).await.map_err(|_| {
@@ -161,7 +262,7 @@ async fn execute_download(
         };
         let mut transferred = resume_from;
         control.report_progress(transferred, total);
-        let mut buffer = [0_u8; 64 * 1024];
+        let mut buffer = vec![0_u8; 64 * 1024];
         loop {
             if control.is_cancelled() {
                 let _ = output.sync_all().await;
@@ -233,6 +334,7 @@ async fn execute_copy(
     job: &TransferJob,
     control: &JobControl,
     provider: Arc<dyn StorageProvider>,
+    checkpoint_dir: &Path,
 ) -> Result<(), JobFailure> {
     let (
         TransferLocation::Provider { path: source, .. },
@@ -254,31 +356,120 @@ async fn execute_copy(
             "Folders cannot be copied by this operation".to_owned(),
         ));
     }
-    let total = metadata.size;
-    control.report_progress(0, total);
-    let reader = provider
-        .read(source)
+    let Some(total) = metadata.size else {
+        return Err(JobFailure::Permanent(
+            "Copy source size is unavailable".to_owned(),
+        ));
+    };
+    let partial = partial_path(checkpoint_dir, &job.id)
+        .map_err(|_| JobFailure::Permanent("Transfer identifier is invalid".to_owned()))?;
+    let source_changed = job.total.is_some_and(|known| known != total);
+    if source_changed {
+        let _ = tokio::fs::remove_file(&partial).await;
+    }
+    let mut resume_from = if source_changed {
+        0
+    } else {
+        resume_offset(&partial, Some(total), true)
+    };
+    if resume_from > 0 && !provider.capabilities().range_reads {
+        resume_from = 0;
+        let _ = tokio::fs::remove_file(&partial).await;
+    }
+    control.report_progress(resume_from, Some(total));
+    if job.checkpoint.partial_path.as_deref() != Some(partial.as_path()) || source_changed {
+        control.set_checkpoint(Some(partial.clone()), None);
+    }
+
+    let mut hasher = ContentHasher::new();
+    let skip_stage = resume_from > 0 && resume_from == total;
+    if skip_stage {
+        hash_existing_partial(&partial, Some(total), &mut hasher).await?;
+    } else {
+        if resume_from > 0 {
+            hash_existing_partial(&partial, Some(resume_from), &mut hasher).await?;
+        }
+        let mut reader = if resume_from > 0 {
+            let range = ByteRange::new(resume_from, None)
+                .map_err(|_| JobFailure::Permanent("Copy range is invalid".to_owned()))?;
+            provider
+                .read_range(source, range)
+                .await
+                .map_err(|error| map_provider_error(error, control))?
+        } else {
+            provider
+                .read(source)
+                .await
+                .map_err(|error| map_provider_error(error, control))?
+        };
+        let mut staged = if resume_from > 0 {
+            tokio::fs::OpenOptions::new()
+                .append(true)
+                .open(&partial)
+                .await
+        } else {
+            tokio::fs::File::create(&partial).await
+        }
+        .map_err(|_| JobFailure::Retryable("Copy checkpoint could not be written".to_owned()))?;
+        let mut transferred = resume_from;
+        let mut buffer = vec![0_u8; 64 * 1024];
+        loop {
+            if control.is_cancelled() {
+                let _ = staged.sync_all().await;
+                return Err(JobFailure::Cancelled);
+            }
+            let read = reader.read(&mut buffer).await.map_err(|_| {
+                if control.is_cancelled() {
+                    JobFailure::Cancelled
+                } else {
+                    JobFailure::Retryable("Copy source stream failed".to_owned())
+                }
+            })?;
+            if read == 0 {
+                break;
+            }
+            staged.write_all(&buffer[..read]).await.map_err(|_| {
+                JobFailure::Retryable("Copy checkpoint could not be written".to_owned())
+            })?;
+            hasher.update(&buffer[..read]);
+            transferred += read as u64;
+            control.report_progress(transferred, Some(total));
+        }
+        staged.sync_all().await.map_err(|_| {
+            JobFailure::Retryable("Copy checkpoint could not be written".to_owned())
+        })?;
+        drop(staged);
+        if transferred != total {
+            let _ = tokio::fs::remove_file(&partial).await;
+            control.set_checkpoint(None, None);
+            return Err(JobFailure::Retryable(
+                "Copy source changed during transfer".to_owned(),
+            ));
+        }
+    }
+
+    let hashes = hasher.finish();
+    if let Err(error) = verify_provider_checksum(&provider, source, &hashes, control).await {
+        if matches!(error, JobFailure::Permanent(_)) {
+            let _ = tokio::fs::remove_file(&partial).await;
+        }
+        return Err(error);
+    }
+    let staged_file = tokio::fs::File::open(&partial)
         .await
-        .map_err(|error| map_provider_error(error, control))?;
-    let hasher = Arc::new(Mutex::new(ContentHasher::new()));
-    let reader = ProgressReader::new(reader, 0, total, control.clone(), Some(Arc::clone(&hasher)));
+        .map_err(|_| JobFailure::Retryable("Copy checkpoint could not be opened".to_owned()))?;
+    let reader = ProgressReader::new(staged_file, total, Some(total), control.clone(), None);
     let entry = provider
         .write(destination, Box::pin(reader))
         .await
         .map_err(|error| map_provider_error(error, control))?;
-    let hashes = finish_hasher(&hasher);
     verify_provider_checksum(&provider, destination, &hashes, control).await?;
     control.set_checksum(Some(hashes.sha256_checksum()));
-    let completed = entry.size.or(total).unwrap_or(0);
+    control.set_checkpoint(None, None);
+    let _ = tokio::fs::remove_file(&partial).await;
+    let completed = entry.size.or(Some(total)).unwrap_or(0);
     control.report_progress(completed, Some(completed));
     Ok(())
-}
-
-fn finish_hasher(hasher: &Arc<Mutex<ContentHasher>>) -> ContentChecksums {
-    let mut guard = hasher
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    std::mem::take(&mut *guard).finish()
 }
 
 async fn verify_provider_checksum(
@@ -643,6 +834,93 @@ mod tests {
         drop(provider);
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_dir_all(downloads).unwrap();
+        std::fs::remove_dir_all(checkpoints).unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_upload_and_copy_resume_from_staging_checkpoint() {
+        let root = temp_dir("staging-root");
+        let source_dir = temp_dir("staging-source");
+        let checkpoints = temp_dir("staging-checkpoints");
+        let provider = Arc::new(LocalProvider::new(&root).unwrap());
+        provider
+            .create_dir(&RemotePath::parse("docs").unwrap())
+            .await
+            .unwrap();
+        let source_file = source_dir.join("hello.txt");
+        std::fs::write(&source_file, b"hello world").unwrap();
+
+        let mut upload = TransferJob::new(
+            "resume-upload",
+            "hello.txt",
+            TransferOperation::Upload,
+            TransferLocation::LocalFile(source_file),
+            provider_location("docs/hello.txt"),
+        )
+        .unwrap();
+        upload.total = Some(11);
+        upload.transferred = 6;
+        let upload_partial = crate::transfer::partial_path(&checkpoints, "resume-upload").unwrap();
+        std::fs::write(&upload_partial, b"hello ").unwrap();
+        let store = Arc::new(MemoryStore(Mutex::new(Vec::new())));
+        let upload_provider = Arc::clone(&provider);
+        let upload_checkpoints = checkpoints.clone();
+        let result = scheduler()
+            .run(upload, CancelToken::new(), store, move |job, control| {
+                let provider = Arc::clone(&upload_provider);
+                let checkpoints = upload_checkpoints.clone();
+                async move { execute_job(&job, &control, provider, &checkpoints).await }
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            result.status,
+            TransferStatus::Completed,
+            "error: {:?}",
+            result.error
+        );
+        assert_eq!(read_all(&provider, "docs/hello.txt").await, b"hello world");
+        assert!(!upload_partial.exists());
+
+        std::fs::write(root.join("docs").join("data.bin"), b"abcdefghij").unwrap();
+        let mut copy = TransferJob::new(
+            "resume-copy",
+            "data-copy.bin",
+            TransferOperation::Copy,
+            provider_location("docs/data.bin"),
+            provider_location("docs/data-copy.bin"),
+        )
+        .unwrap();
+        copy.total = Some(10);
+        copy.transferred = 4;
+        let copy_partial = crate::transfer::partial_path(&checkpoints, "resume-copy").unwrap();
+        std::fs::write(&copy_partial, b"abcd").unwrap();
+        let store = Arc::new(MemoryStore(Mutex::new(Vec::new())));
+        let copy_provider = Arc::clone(&provider);
+        let copy_checkpoints = checkpoints.clone();
+        let result = scheduler()
+            .run(copy, CancelToken::new(), store, move |job, control| {
+                let provider = Arc::clone(&copy_provider);
+                let checkpoints = copy_checkpoints.clone();
+                async move { execute_job(&job, &control, provider, &checkpoints).await }
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            result.status,
+            TransferStatus::Completed,
+            "error: {:?}",
+            result.error
+        );
+        assert_eq!(
+            read_all(&provider, "docs/data-copy.bin").await,
+            b"abcdefghij"
+        );
+        assert!(!copy_partial.exists());
+
+        drop(provider);
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(source_dir).unwrap();
         std::fs::remove_dir_all(checkpoints).unwrap();
     }
 }
