@@ -36,6 +36,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "007_transfer_checksums.sql",
         include_str!("migrations/007_transfer_checksums.sql"),
     ),
+    (
+        "008_cache_entries.sql",
+        include_str!("migrations/008_cache_entries.sql"),
+    ),
 ];
 
 const TRANSFER_JOB_COLUMNS: &str = "id, name, operation, status, transferred, total, attempts, error, source_json, destination_json, checkpoint_partial_path, checkpoint_session_key, checksum_algorithm, checksum_value";
@@ -593,6 +597,79 @@ impl Database {
         Ok(recovered)
     }
 
+    pub fn upsert_cache_entry(&self, entry: &CacheEntry) -> Result<(), rusqlite::Error> {
+        self.connection.execute(
+            "INSERT INTO cache_entries (id, provider, account_id, root_id, kind, cache_key, size_bytes, last_accessed)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(provider, account_id, root_id, kind, cache_key) DO UPDATE SET
+               id = excluded.id,
+               size_bytes = excluded.size_bytes,
+               last_accessed = excluded.last_accessed",
+            (
+                &entry.id,
+                &entry.provider,
+                &entry.account_id,
+                &entry.root_id,
+                &entry.kind,
+                &entry.cache_key,
+                entry.size_bytes.min(i64::MAX as u64) as i64,
+                entry.last_accessed,
+            ),
+        )?;
+        Ok(())
+    }
+
+    pub fn cache_entry(
+        &self,
+        provider: &str,
+        account_id: &str,
+        root_id: &str,
+        kind: &str,
+        cache_key: &str,
+    ) -> Result<Option<CacheEntry>, rusqlite::Error> {
+        self.connection
+            .query_row(
+                "SELECT id, provider, account_id, root_id, kind, cache_key, size_bytes, last_accessed
+                 FROM cache_entries
+                 WHERE provider = ?1 AND account_id = ?2 AND root_id = ?3 AND kind = ?4 AND cache_key = ?5",
+                (provider, account_id, root_id, kind, cache_key),
+                cache_entry_from_row,
+            )
+            .optional()
+    }
+
+    pub fn touch_cache_entry(&self, id: &str, last_accessed: i64) -> Result<(), rusqlite::Error> {
+        self.connection.execute(
+            "UPDATE cache_entries SET last_accessed = ?2 WHERE id = ?1",
+            (id, last_accessed),
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_cache_entry(&self, id: &str) -> Result<(), rusqlite::Error> {
+        self.connection
+            .execute("DELETE FROM cache_entries WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn cache_entries_by_lru(&self) -> Result<Vec<CacheEntry>, rusqlite::Error> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, provider, account_id, root_id, kind, cache_key, size_bytes, last_accessed
+             FROM cache_entries ORDER BY last_accessed ASC, rowid ASC",
+        )?;
+        let entries = statement.query_map([], cache_entry_from_row)?.collect();
+        entries
+    }
+
+    pub fn cache_total_bytes(&self) -> Result<u64, rusqlite::Error> {
+        let total: i64 = self.connection.query_row(
+            "SELECT COALESCE(SUM(size_bytes), 0) FROM cache_entries",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(total.max(0) as u64)
+    }
+
     pub fn migrate(&self) -> Result<(), rusqlite::Error> {
         self.connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -624,6 +701,31 @@ pub struct Account {
     pub id: String,
     pub email: String,
     pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheEntry {
+    pub id: String,
+    pub provider: String,
+    pub account_id: String,
+    pub root_id: String,
+    pub kind: String,
+    pub cache_key: String,
+    pub size_bytes: u64,
+    pub last_accessed: i64,
+}
+
+fn cache_entry_from_row(row: &rusqlite::Row<'_>) -> Result<CacheEntry, rusqlite::Error> {
+    Ok(CacheEntry {
+        id: row.get(0)?,
+        provider: row.get(1)?,
+        account_id: row.get(2)?,
+        root_id: row.get(3)?,
+        kind: row.get(4)?,
+        cache_key: row.get(5)?,
+        size_bytes: row.get::<_, i64>(6)?.max(0) as u64,
+        last_accessed: row.get(7)?,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -162,3 +162,35 @@
 
 - Google Drive checksum verification is validated only through unit/API shape tests here; live network behavior depends on Drive returning `md5Checksum` (Google Docs and some files have no checksum and fall back to streamed SHA-256).
 - Cache manager (Commit 6), TTL/orphan cleanup (Commit 7), and integration/regression tests (Commit 8) remain.
+
+## Commit 6: Cache Manager with Quota and LRU
+
+### Changes
+
+- Added migration `008_cache_entries.sql` with account/root-scoped unique cache rows, size, last-accessed and LRU index.
+- Added `Database` cache methods: `upsert_cache_entry`, `cache_entry`, `touch_cache_entry`, `delete_cache_entry`, `cache_entries_by_lru`, `cache_total_bytes`, plus `CacheEntry` type.
+- Added `core::cache` with:
+  - `CacheScope` (`provider + account_id + root_id`) validation.
+  - `CacheKind` (`metadata` / `content`).
+  - `CacheManager` with configurable quota (default 256 MiB), root creation, SHA-256 hashed scope/key paths, atomic temp-file writes, restrictive Unix permissions (0700 dirs/0600 files), DB upsert, LRU touch, and quota eviction.
+  - Oversized entries are not cached; missing/corrupt entries remove their DB row; temp files are removed on failure.
+- Wired cache into Tauri `AppState` using `app_data/cache` and 256 MiB quota; `preview_local_file` now checks/stores content cache keyed by provider/account/root and path+size+modified time. Cache failures do not block preview.
+- Unit tests cover account/root isolation, LRU eviction with forced access ordering, oversized rejection, temp-file cleanup, metadata/content separation, and missing-file cleanup.
+
+### Verification
+
+- `cargo fmt --all -- --check`: passed
+- `cargo check --workspace --all-targets`: passed
+- `cargo test --workspace`: 70 passed (4 app + 37 core + 29 providers), 0 failed
+- `cargo clippy --workspace --all-targets -- -D warnings`: passed
+- `npm run typecheck`: passed
+- `npm run lint`: passed
+- `npm run build`: passed
+
+### Known Limitations After Commit 6
+
+- Metadata cache API exists and is tested but local folder listing is not yet cached (avoids stale listing invalidation complexity).
+- Quota is a compile-time default (256 MiB), not user-configurable in Settings yet.
+- Windows restrictive permissions are best-effort (Unix modes applied; no Windows ACL hardening yet).
+- Cache content is plaintext until encryption work lands; encrypted payloads must never be cached decrypted later.
+- TTL cleanup/orphan recovery (Commit 7) and final integration/regression tests (Commit 8) remain.

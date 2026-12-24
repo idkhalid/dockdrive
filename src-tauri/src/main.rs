@@ -1,4 +1,5 @@
 use dockdrive_core::{
+    cache::{CacheManager, CacheScope, DEFAULT_CACHE_QUOTA_BYTES},
     db::{Account, Database, TransferRow},
     transfer::{
         execute_job, finalize_partial_download, partial_path, resume_offset, CancelToken,
@@ -112,6 +113,7 @@ struct AppState {
     controls: Arc<Mutex<HashMap<String, Arc<TransferGate>>>>,
     job_cancellations: Arc<Mutex<HashMap<String, CancelToken>>>,
     scheduler: Arc<TransferScheduler>,
+    cache: Arc<CacheManager>,
     webdav: Arc<Mutex<Option<RunningServer>>>,
 }
 
@@ -1809,6 +1811,32 @@ async fn preview_local_file(
     if metadata.size.is_some_and(|size| size > MAX_PREVIEW_BYTES) {
         return Err("File is too large to preview. Download it instead.".to_owned());
     }
+    let scope = CacheScope::new("local", LOCAL_ROOT_ACCOUNT_ID, LOCAL_ROOT_ID)
+        .map_err(|_| "Local preview cache scope is invalid".to_owned())?;
+    let cache_key = format!(
+        "preview:{}:{}:{}",
+        source.as_str(),
+        metadata.size.unwrap_or(0),
+        metadata.modified_at.unwrap_or(0)
+    );
+    let cache = Arc::clone(&state.cache);
+    let database = Arc::clone(&state.database);
+    let cache_scope = scope.clone();
+    let lookup_key = cache_key.clone();
+    let cached =
+        tauri::async_runtime::spawn_blocking(move || -> Result<Option<Vec<u8>>, String> {
+            let database = database
+                .lock()
+                .map_err(|_| "Account database is unavailable".to_owned())?;
+            cache
+                .get_content(&database, &cache_scope, &lookup_key)
+                .map_err(|_| "Local preview cache failed".to_owned())
+        })
+        .await
+        .map_err(|_| "Local preview cache failed".to_owned())??;
+    if let Some(bytes) = cached {
+        return Ok(tauri::ipc::Response::new(bytes));
+    }
     let reader = provider
         .read(&source)
         .await
@@ -1822,6 +1850,16 @@ async fn preview_local_file(
     if bytes.len() as u64 > MAX_PREVIEW_BYTES {
         return Err("File is too large to preview. Download it instead.".to_owned());
     }
+    let cache = Arc::clone(&state.cache);
+    let database = Arc::clone(&state.database);
+    let bytes = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        if let Ok(database) = database.lock() {
+            let _ = cache.store_content(&database, &scope, &cache_key, &bytes);
+        }
+        Ok(bytes)
+    })
+    .await
+    .map_err(|_| "Local preview cache failed".to_owned())??;
     Ok(tauri::ipc::Response::new(bytes))
 }
 
@@ -2160,6 +2198,10 @@ fn main() {
                 .map(transfer_event_from_row)
                 .collect();
             let transfers = Arc::new(Mutex::new(initial_transfers));
+            let cache = Arc::new(CacheManager::new(
+                data_dir.join("cache"),
+                DEFAULT_CACHE_QUOTA_BYTES,
+            )?);
             let scheduler = Arc::new(
                 TransferScheduler::new(
                     RetryPolicy {
@@ -2183,6 +2225,7 @@ fn main() {
                 controls: Arc::new(Mutex::new(HashMap::new())),
                 job_cancellations: Arc::new(Mutex::new(HashMap::new())),
                 scheduler,
+                cache,
                 webdav: Arc::new(Mutex::new(None)),
             });
             let resume_handle = app.handle().clone();
