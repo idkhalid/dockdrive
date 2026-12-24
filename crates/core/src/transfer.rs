@@ -7,11 +7,16 @@ use std::{
 use tokio::io::AsyncRead;
 
 pub mod checksum;
+pub mod cleanup;
 pub mod executor;
 pub mod job;
 pub mod scheduler;
 
 pub use checksum::{ChecksumError, ContentChecksums, ContentHasher};
+pub use cleanup::{
+    cleanup_transfer_artifacts, unix_micros, CleanupError, CleanupPolicy, CleanupReport,
+    UPLOAD_SESSION_KIND,
+};
 pub use executor::execute_job;
 pub use job::{
     TransferCheckpoint, TransferJob, TransferJobError, TransferLocation, TransferOperation,

@@ -1,11 +1,12 @@
 use dockdrive_core::{
     cache::{CacheManager, CacheScope, DEFAULT_CACHE_QUOTA_BYTES},
-    db::{Account, Database, TransferRow},
+    db::{Account, Database, TransferArtifact, TransferRow},
     transfer::{
-        execute_job, finalize_partial_download, partial_path, resume_offset, CancelToken,
-        ConcurrencyLimits, RetryPolicy, SavedDownload, TransferError, TransferJob,
-        TransferJobObserver, TransferJobStore, TransferLocation, TransferOperation,
-        TransferScheduler, TransferStatus,
+        cleanup_transfer_artifacts, execute_job, finalize_partial_download, partial_path,
+        resume_offset, unix_micros, CancelToken, CleanupPolicy, ConcurrencyLimits, RetryPolicy,
+        SavedDownload, TransferError, TransferJob, TransferJobObserver, TransferJobStore,
+        TransferLocation, TransferOperation, TransferScheduler, TransferStatus,
+        UPLOAD_SESSION_KIND,
     },
     vault::{KeyringVault, SecretId, Vault, VaultError},
     vfs::{StorageRoot, VfsResolver},
@@ -25,7 +26,7 @@ use std::{
     collections::HashMap,
     env, fs,
     sync::{Arc, Condvar, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
@@ -936,6 +937,24 @@ async fn upload_google_file(
     Ok(Some(file))
 }
 
+fn register_upload_artifact(
+    database: &Arc<Mutex<Database>>,
+    transfer_id: &str,
+    session_id: &SecretId,
+) -> Result<(), GoogleDriveError> {
+    let database = database
+        .lock()
+        .map_err(|_| GoogleDriveError::UploadSession)?;
+    database
+        .upsert_transfer_artifact(&TransferArtifact {
+            transfer_id: transfer_id.to_owned(),
+            kind: UPLOAD_SESSION_KIND.to_owned(),
+            reference: session_id.as_str().to_owned(),
+            updated_at: unix_micros(SystemTime::now()),
+        })
+        .map_err(|_| GoogleDriveError::UploadSession)
+}
+
 fn map_google_upload_error(error: GoogleDriveError) -> String {
     match error {
         GoogleDriveError::InvalidName => "File name is invalid".to_owned(),
@@ -1026,6 +1045,8 @@ async fn run_upload(
     };
     let control_gate = Arc::clone(&gate);
     let before_read = move || control_gate.wait();
+    let artifact_database = Arc::clone(&database);
+    let artifact_transfer_id = progress_id.clone();
     let result =
         tauri::async_runtime::spawn_blocking(move || -> Result<DriveFile, GoogleDriveError> {
             let vault = KeyringVault;
@@ -1043,6 +1064,12 @@ async fn run_upload(
                 match client.query_upload(&session_url, size)? {
                     UploadCheck::Complete(file) => {
                         let _ = vault.remove(&session_id);
+                        if let Ok(database) = artifact_database.lock() {
+                            let _ = database.delete_transfer_artifact(
+                                &artifact_transfer_id,
+                                UPLOAD_SESSION_KIND,
+                            );
+                        }
                         return Ok(file);
                     }
                     UploadCheck::Incomplete { offset } => (session_url, offset),
@@ -1053,6 +1080,14 @@ async fn run_upload(
                         vault
                             .store(&session_id, &session)
                             .map_err(|_| GoogleDriveError::UploadSession)?;
+                        if let Err(error) = register_upload_artifact(
+                            &artifact_database,
+                            &artifact_transfer_id,
+                            &session_id,
+                        ) {
+                            let _ = vault.remove(&session_id);
+                            return Err(error);
+                        }
                         (session, 0)
                     }
                 }
@@ -1062,6 +1097,12 @@ async fn run_upload(
                 vault
                     .store(&session_id, &session)
                     .map_err(|_| GoogleDriveError::UploadSession)?;
+                if let Err(error) =
+                    register_upload_artifact(&artifact_database, &artifact_transfer_id, &session_id)
+                {
+                    let _ = vault.remove(&session_id);
+                    return Err(error);
+                }
                 (session, 0)
             };
             let file = client.upload_to_session(
@@ -1074,6 +1115,10 @@ async fn run_upload(
                 before_read,
             )?;
             let _ = vault.remove(&session_id);
+            if let Ok(database) = artifact_database.lock() {
+                let _ =
+                    database.delete_transfer_artifact(&artifact_transfer_id, UPLOAD_SESSION_KIND);
+            }
             Ok(file)
         })
         .await
@@ -1987,7 +2032,7 @@ fn list_transfers(state: State<'_, AppState>) -> Result<Vec<TransferProgressEven
         .map_err(|_| "Transfer list is unavailable".to_owned())
 }
 
-fn cleanup_transfer_artifacts(app: &AppHandle, row: &TransferRow) {
+fn cleanup_finished_transfer_artifacts(app: &AppHandle, row: &TransferRow) {
     if row.direction == "upload" {
         if let Ok(session_id) = upload_session_id(&row.id) {
             let _ = KeyringVault.remove(&session_id);
@@ -2015,7 +2060,8 @@ fn clear_finished_transfers(app: AppHandle, state: State<'_, AppState>) -> Resul
         for row in rows.iter().filter(|row| {
             row.status != "queued" && row.status != "running" && row.status != "paused"
         }) {
-            cleanup_transfer_artifacts(&app, row);
+            cleanup_finished_transfer_artifacts(&app, row);
+            let _ = database.delete_transfer_artifact(&row.id, UPLOAD_SESSION_KIND);
         }
         database
             .clear_finished_transfers()
@@ -2202,6 +2248,14 @@ fn main() {
                 data_dir.join("cache"),
                 DEFAULT_CACHE_QUOTA_BYTES,
             )?);
+            let _ = cleanup_transfer_artifacts(
+                &data_dir.join("partials"),
+                &database,
+                &KeyringVault,
+                SystemTime::now(),
+                CleanupPolicy::default(),
+            );
+            let _ = cache.cleanup_stale(&database, Duration::from_secs(30 * 24 * 60 * 60));
             let scheduler = Arc::new(
                 TransferScheduler::new(
                     RetryPolicy {

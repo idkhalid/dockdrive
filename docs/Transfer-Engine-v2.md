@@ -194,3 +194,32 @@
 - Windows restrictive permissions are best-effort (Unix modes applied; no Windows ACL hardening yet).
 - Cache content is plaintext until encryption work lands; encrypted payloads must never be cached decrypted later.
 - TTL cleanup/orphan recovery (Commit 7) and final integration/regression tests (Commit 8) remain.
+
+## Commit 7: TTL Cleanup and Orphan Session Recovery
+
+### Changes
+
+- Added migration `009_transfer_artifacts.sql` (`transfer_artifacts` keyed by transfer_id + kind with reference/updated_at) and `Database` methods `upsert_transfer_artifact`, `delete_transfer_artifact`, `transfer_artifacts`, plus `TransferArtifact`.
+- Added `core::transfer::cleanup`:
+  - `CleanupPolicy` (default 7-day TTL), `CleanupReport`, `CleanupError`.
+  - `cleanup_transfer_artifacts` removes vault-backed session artifacts that are orphaned (no transfer row), completed, or terminal and older than TTL; keeps active jobs and fresh retryable artifacts; clears artifact rows only after successful vault removal; reports skipped sessions when vault is unavailable.
+  - Scans partial directory for `<transfer-id>.part`: keeps active/fresh retryable checkpoints, removes orphan, completed, and expired terminal partials.
+- Added `CacheManager::cleanup_stale` (TTL for cache entries/files based on last_accessed) with test.
+- Google upload flow now registers `upload_session` artifacts in SQLite immediately after vault storage, removes artifact on completion, and rolls back the vault entry if artifact registration fails.
+- Clear-finished cleanup deletes artifact rows along with vault/partial artifacts.
+- Startup runs transfer artifact cleanup and 30-day cache TTL cleanup (best effort) after recovering jobs.
+- Unit tests cover orphan/expired/completed/active artifact cleanup, partial cleanup, vault skipped/failure behavior (via fake vault), and stale cache cleanup.
+
+### Verification
+
+- `cargo fmt --all -- --check`: passed
+- `cargo check --workspace --all-targets`: passed
+- `cargo test --workspace`: 72 passed (4 app + 39 core + 29 providers), 0 failed
+- `cargo clippy --workspace --all-targets -- -D warnings`: passed
+
+### Known Limitations After Commit 7
+
+- Cleanup is startup-time only; no periodic background timer yet.
+- Vault sessions created before the artifact table existed are not enumerated by keyring and rely on transfer-row/legacy cleanup paths.
+- Cleanup failures during startup are best-effort and not surfaced in UI.
+- Final integration/regression tests (Commit 8) remain.

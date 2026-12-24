@@ -19,6 +19,10 @@ impl SecretId {
 
         Ok(Self(value))
     }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 pub trait Vault: Send + Sync {

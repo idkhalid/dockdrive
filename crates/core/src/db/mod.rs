@@ -40,6 +40,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "008_cache_entries.sql",
         include_str!("migrations/008_cache_entries.sql"),
     ),
+    (
+        "009_transfer_artifacts.sql",
+        include_str!("migrations/009_transfer_artifacts.sql"),
+    ),
 ];
 
 const TRANSFER_JOB_COLUMNS: &str = "id, name, operation, status, transferred, total, attempts, error, source_json, destination_json, checkpoint_partial_path, checkpoint_session_key, checksum_algorithm, checksum_value";
@@ -670,6 +674,56 @@ impl Database {
         Ok(total.max(0) as u64)
     }
 
+    pub fn upsert_transfer_artifact(
+        &self,
+        artifact: &TransferArtifact,
+    ) -> Result<(), rusqlite::Error> {
+        self.connection.execute(
+            "INSERT INTO transfer_artifacts (transfer_id, kind, reference, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(transfer_id, kind) DO UPDATE SET
+               reference = excluded.reference,
+               updated_at = excluded.updated_at",
+            (
+                &artifact.transfer_id,
+                &artifact.kind,
+                &artifact.reference,
+                artifact.updated_at,
+            ),
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_transfer_artifact(
+        &self,
+        transfer_id: &str,
+        kind: &str,
+    ) -> Result<(), rusqlite::Error> {
+        self.connection.execute(
+            "DELETE FROM transfer_artifacts WHERE transfer_id = ?1 AND kind = ?2",
+            (transfer_id, kind),
+        )?;
+        Ok(())
+    }
+
+    pub fn transfer_artifacts(&self) -> Result<Vec<TransferArtifact>, rusqlite::Error> {
+        let mut statement = self.connection.prepare(
+            "SELECT transfer_id, kind, reference, updated_at
+             FROM transfer_artifacts ORDER BY updated_at ASC, transfer_id ASC",
+        )?;
+        let artifacts = statement
+            .query_map([], |row| {
+                Ok(TransferArtifact {
+                    transfer_id: row.get(0)?,
+                    kind: row.get(1)?,
+                    reference: row.get(2)?,
+                    updated_at: row.get(3)?,
+                })
+            })?
+            .collect();
+        artifacts
+    }
+
     pub fn migrate(&self) -> Result<(), rusqlite::Error> {
         self.connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -701,6 +755,14 @@ pub struct Account {
     pub id: String,
     pub email: String,
     pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferArtifact {
+    pub transfer_id: String,
+    pub kind: String,
+    pub reference: String,
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

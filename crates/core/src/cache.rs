@@ -4,7 +4,7 @@ use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 pub const DEFAULT_CACHE_QUOTA_BYTES: u64 = 256 * 1024 * 1024;
@@ -226,6 +226,33 @@ impl CacheManager {
             evicted += 1;
         }
         Ok(evicted)
+    }
+
+    pub fn cleanup_stale(
+        &self,
+        database: &Database,
+        max_age: Duration,
+    ) -> Result<usize, CacheError> {
+        let now = now_micros();
+        let max_age_micros = max_age.as_micros().min(i64::MAX as u128) as i64;
+        let threshold = now.saturating_sub(max_age_micros);
+        let mut removed = 0;
+        for entry in database.cache_entries_by_lru()? {
+            if entry.last_accessed >= threshold {
+                break;
+            }
+            let kind = CacheKind::parse(&entry.kind).ok_or(CacheError::InvalidScope)?;
+            let scope = CacheScope {
+                provider: entry.provider.clone(),
+                account_id: entry.account_id.clone(),
+                root_id: entry.root_id.clone(),
+            };
+            let (_, path) = self.entry_path(kind, &scope, &entry.cache_key)?;
+            let _ = fs::remove_file(&path);
+            database.delete_cache_entry(&entry.id)?;
+            removed += 1;
+        }
+        Ok(removed)
     }
 
     pub fn path_for(
@@ -456,6 +483,44 @@ mod tests {
             .cache_entry("local", "account", "root", "metadata", "meta")
             .unwrap()
             .is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn cleanup_stale_removes_old_cache_entries_and_files() {
+        let root = temp_root("stale");
+        let database = Database::open_in_memory().unwrap();
+        let manager = CacheManager::new(&root, 1024).unwrap();
+        let scope = CacheScope::new("local", "account", "root").unwrap();
+        assert!(manager
+            .store_content(&database, &scope, "old", b"old")
+            .unwrap());
+        assert!(manager
+            .store_content(&database, &scope, "fresh", b"fresh")
+            .unwrap());
+        let old_entry = database
+            .cache_entry("local", "account", "root", "content", "old")
+            .unwrap()
+            .unwrap();
+        database
+            .touch_cache_entry(&old_entry.id, super::now_micros() - 10_000_000)
+            .unwrap();
+        assert_eq!(
+            manager
+                .cleanup_stale(&database, std::time::Duration::from_secs(1))
+                .unwrap(),
+            1
+        );
+        assert_eq!(manager.get_content(&database, &scope, "old").unwrap(), None);
+        assert_eq!(
+            manager.get_content(&database, &scope, "fresh").unwrap(),
+            Some(b"fresh".to_vec())
+        );
+        assert_eq!(
+            manager
+                .cleanup_stale(&database, std::time::Duration::from_secs(1))
+                .unwrap(),
+            0
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 }
